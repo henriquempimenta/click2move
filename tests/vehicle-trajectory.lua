@@ -661,6 +661,56 @@ test("gentle entry corrections do not inherit a distant corner's tight radius", 
   end
 end)
 
+local function bridge_comparison_path(blocks)
+  local points = {point(0), point(80), point(80, 27), point(120, 27), point(120),
+    point(175), point(175, 40), point(245, 40)}
+  local x, y = 245, 40
+  for _ = 1, blocks do
+    y = 120 - y
+    points[#points + 1] = point(x, y)
+    x = x + 30
+    points[#points + 1] = point(x, y)
+  end
+  return path(points)
+end
+
+-- Favor the bridged plan's lower piece count whenever both plans can be scored.
+local bridge_comparison = {target_radius = 20, score = function(pieces) return #pieces end}
+
+local function assert_continuous_route(plan, route)
+  local offset, position = 0, route[1].position
+  for _, segment in ipairs(plan.segments) do
+    near(segment.start_s, offset, 1e-8, "arc-length offset at join")
+    same(segment.a, position, 1e-7)
+    same(Trajectory.sample(plan, offset + segment.length / 2), Trajectory.segment_position(segment, .5), 1e-7)
+    offset, position = offset + segment.length, segment.b
+    near(segment.end_s, offset, 1e-8, "arc-length offset at end")
+  end
+  near(plan.total_length, offset)
+  same(position, route[#route].position)
+end
+
+test("discarding an unbridged alternative over the segment cap preserves the selected route", function()
+  local route = bridge_comparison_path(28)
+  local plan = Trajectory.build(route, 3, nil, bridge_comparison)
+  local before_bridging = plan.merge_work + plan.simplify_work + plan.racing_work
+  local unbridged = Trajectory.build(route, 3, before_bridging, bridge_comparison)
+  assert(#plan.segments <= 128 and #unbridged.segments > 128 and unbridged.bridge_work == 0
+    and not plan.bridge_scoring_work, "fixture must exceed the cap only for the alternative")
+  assert_continuous_route(plan, route)
+end)
+
+test("discarding an unbridged alternative when scoring runs out of work preserves the selected route", function()
+  local route = bridge_comparison_path(1)
+  local full = Trajectory.build(route, 3, nil, bridge_comparison)
+  local assembly_work = full.merge_work + full.simplify_work + full.racing_work + full.bridge_work
+  local limited = Trajectory.build(route, 3, assembly_work, bridge_comparison)
+  assert(full.bridge_scoring_work and limited.bridge_work == full.bridge_work
+    and limited.build_work == assembly_work and not limited.bridge_scoring_work,
+    "fixture must reach the comparison with no work left for scoring")
+  assert_continuous_route(limited, route)
+end)
+
 local function private(fn, name)
   for index = 1, 100 do
     local key, value = debug.getupvalue(fn, index)

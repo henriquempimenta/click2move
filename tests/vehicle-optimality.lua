@@ -538,7 +538,8 @@ local function speed_fixture(spec)
   state.player = Fake.player(state, {character = state.character, surface = state.surface,
     vehicle = state.entity, physical_vehicle = state.entity})
   state.global_settings = {["c2m-update-interval"] = {value = 1}}
-  state.player_settings = Fake.player_settings({["c2m-vehicle-path-margin"] = spec.margin or 3})
+  state.player_settings = Fake.player_settings({["c2m-vehicle-path-margin"] = spec.margin or 3,
+    ["c2m-debug-curve"] = spec.debug_curve})
   local function boot()
     local runtime = Fake.vm(state)
     runtime.env.prototypes = {tile = tiles}
@@ -686,6 +687,34 @@ test("reload and join rebuild the same >128-piece curve after tile, fuel and fri
   cold.vehicle_speed.control(cold_state.entity, cold_goal.path, 1, 3, 0, cold_data)
   same_geometry(cold.vehicle_speed.trajectory(cold_state.entity, cold_goal.path, 3, nil, cold_goal),
     fresh.vehicle_speed.trajectory(fresh_state.entity, fresh_goal.path, 3, nil, fresh_goal), "pre-commit cache")
+end)
+
+test("control redraws the debug overlay when a long route commits after a tile change", function()
+  local points = {point(0, 0), point(120, 0), point(120, 60)}
+  for block = 1, 40 do
+    local x, y = 120 + block * 30, block % 2 == 1 and 60 or 75
+    points[#points + 1] = point(x, y)
+    points[#points + 1] = point(x, 135 - y)
+  end
+  local state, runtime, data = speed_fixture({points = points, margin = 5,
+    tiles = TILES_SPACE_AGE, debug_curve = true})
+  local goal, speed = data.goals[1], runtime.vehicle_speed
+  local grass = speed.trajectory(state.entity, goal.path, goal.path_clearance, nil, goal)
+  local old_objects = goal.rendering.path_objects
+  assert(#old_objects > 0 and not goal.vehicle_reference, "fixture needs an uncommitted overlay")
+
+  state.tile_fn = function() return "smooth-ice" end
+  runtime.advance(1)
+  local ice = speed.trajectory(state.entity, goal.path, goal.path_clearance, nil, goal)
+  local reference = goal.vehicle_reference
+  assert(reference and reference.route_model and not reference.geometry,
+    "fixture needs a committed route that only saves its build inputs")
+  assert(#ice.segments ~= #grass.segments, "the tile change must alter geometry")
+  for _, object in ipairs(old_objects) do assert(not object.valid, "grass overlay stayed visible") end
+  local ice_objects = goal.rendering.path_objects
+  assert(#ice_objects > 0 and goal.rendering.curve_reference == reference, "ice overlay was not drawn")
+  runtime.advance(1)
+  assert(goal.rendering.path_objects == ice_objects, "unchanged reference was redrawn")
 end)
 
 test("changing sampled tiles before committing a curve gives warm and cold VMs the same route", function()

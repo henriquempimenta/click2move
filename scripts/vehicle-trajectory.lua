@@ -10,7 +10,7 @@
 local Trajectory = {}
 -- Saved arc-length anchors belong to a particular reference construction.
 -- Bump when that construction changes, so old anchors are projected afresh.
-Trajectory.REVISION = 7
+Trajectory.REVISION = 8
 
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 local TAU = 2 * math.pi
@@ -1021,11 +1021,19 @@ local function detour_bridge(points, corners, covered, first, clearance, origina
     first_corner = first, last_corner = last}
 end
 
--- Connect the simplified points and their corners. Appending writes each
--- piece's offsets, so the last assembly owns them.
-local function assemble(plan, points, corners, first, last)
+-- Scoring candidates can share corners with the route. Give each candidate
+-- its own offsets; the underlying curve geometry is read-only here.
+local function append_copy(plan, piece, length)
+  local segment = {}
+  for key, value in pairs(piece) do segment[key] = value end
+  append(plan, segment, length)
+end
+
+-- Connect the simplified points and their corners.
+local function assemble(plan, points, corners, first, last, append_piece)
   plan.segments, plan.total_length = {}, 0
   first, last = first or 1, last or #points
+  append_piece = append_piece or append
   local start = points[first]
   local position, cursor_source, source_index, cursor = start.position, start.source, start.index, first + 1
   while cursor <= last do
@@ -1034,9 +1042,9 @@ local function assemble(plan, points, corners, first, last)
       cursor_source, corner and corner.path_start or p.source, source_index, p.index)
     if corner then
       if corner.pieces then
-        for _, piece in ipairs(corner.pieces) do append(plan, piece, piece_length(piece)) end
+        for _, piece in ipairs(corner.pieces) do append_piece(plan, piece, piece_length(piece)) end
       else
-        append(plan, corner, piece_length(corner))
+        append_piece(plan, corner, piece_length(corner))
       end
       cursor = (corner.last_corner or cursor) + 1
       position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
@@ -1057,8 +1065,8 @@ local function detour_saves_time(detour, points, corners, shifts, work, score)
   -- Include the approaches and all connecting straights between the same
   -- endpoints, so both alternatives get the same acceleration and stop.
   local bridged, separate = {}, {}
-  assemble(bridged, points, {[first] = detour}, first - 1, last + 1)
-  assemble(separate, points, rival, first - 1, last + 1)
+  assemble(bridged, points, {[first] = detour}, first - 1, last + 1, append_copy)
+  assemble(separate, points, rival, first - 1, last + 1, append_copy)
   local cost = (#bridged.segments + #separate.segments + 4) * 12
   return spend(work, cost) and score(bridged.segments) <= DETOUR_TIME_RATIO * score(separate.segments)
 end
@@ -1581,16 +1589,13 @@ build_plan = function(path, clearance, work_limit, opts)
   -- keep them only if they are faster than the corners they replaced: a
   -- longer outer-wall line can lose more than its wider turns gain.
   if unbridged and #plan.segments <= 128 then
-    local alternative = {segments = {}, total_length = 0}
-    assemble(alternative, points, unbridged)
+    local alternative = {}
+    assemble(alternative, points, unbridged, nil, nil, append_copy)
     local cost = (#plan.segments + #alternative.segments + 4) * 12
     if #alternative.segments <= 128 and spend(shared, cost) then
       plan.bridge_scoring_work = cost
       if score(alternative.segments) < score(plan.segments) then
         plan.segments, plan.total_length, plan.bridges_rejected = alternative.segments, alternative.total_length, true
-      else
-        -- Both lists share corner pieces, and appending sets their offsets.
-        assemble(plan, points, corners)
       end
     end
   end

@@ -724,7 +724,7 @@ test("car preview draws recorded and usable margins and the exact curve without 
   for _ = 1, 10 do runtime.tick() end
   local committed = moving.goals[1].vehicle_reference
   assert(committed, "controller did not commit its reference")
-  assert(moving.goals[1].rendering.curve_reference == committed.geometry, "overlay retained a pre-control curve")
+  assert(moving.goals[1].rendering.curve_reference == committed, "overlay retained a pre-control curve")
   setting(runtime, state, "c2m-debug-bezier", false)
   assert(moving.goals[1].vehicle_reference == committed, "debug toggle changed the committed route")
 end)

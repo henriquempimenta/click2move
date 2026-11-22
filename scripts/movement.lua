@@ -290,7 +290,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
     data.current_waypoint, goal.path_clearance, speed * step_ticks, data, speed_context,
     speed * config.update_interval)
   if (config.debug_curve or config.debug_bezier or config.debug_margins) and goal.rendering
-      and goal.vehicle_reference and goal.rendering.curve_reference ~= goal.vehicle_reference.geometry then
+      and goal.rendering.curve_reference ~= goal.vehicle_reference then
     Rendering.render_goal(player_index, data, goal, 1)
   end
   if reached and reached > data.current_waypoint then
