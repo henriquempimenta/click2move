@@ -1,15 +1,16 @@
 -- A reference trajectory inside the corridor of a pathfinder polyline.
 -- Straight grid runs become one segment. Corners get tangent circular fillets
 -- only when their clearance is known; half-leg trims cannot overlap. Where a
--- corner allows, a racing line across both sides of the corridor replaces its
--- fillet, and one curve replaces a lane shift's two corners. Each stays within
--- the half legs of its corners and is certified against the original path.
+-- corner allows and the vehicle is not already at top speed, a racing line
+-- across both sides of the corridor widens its turn, and multi-corner bridges
+-- smooth lane shifts, S-bends, hairpins/U-turns, and obstacle detours. Every
+-- curve is certified against the original unsimplified polyline corridor.
 -- A bounded refit then shares space across neighboring bends, and a terminal
 -- circle can stop at the goal without preserving the final waypoint heading.
 local Trajectory = {}
 -- Saved arc-length anchors belong to a particular reference construction.
 -- Bump when that construction changes, so old anchors are projected afresh.
-Trajectory.REVISION = 5
+Trajectory.REVISION = 6
 
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 local TAU = 2 * math.pi
@@ -120,8 +121,6 @@ end
 
 local function append_line(plan, a, b, source_start, source_end, first, last)
   local length = distance(a, b)
-  -- Racing lines meet at a leg's middle, computed from either end; a
-  -- rounding-sized line between them would have an arbitrary heading.
   if length <= 1e-9 then return end
   append(plan, {kind = "line", a = copy(a), b = copy(b),
     tangent = {x = (b.x - a.x) / length, y = (b.y - a.y) / length},
@@ -138,15 +137,12 @@ local function collapse(path, distances)
     distances[index], previous = source, p
     local last = points[#points]
     if last and last.position.x == p.x and last.position.y == p.y then
-      -- Retain the latest index for repeated endpoints without a zero leg.
       last.index, last.source = index, distances[index]
     else
       local current
       while #points >= 2 do
         local a, b = points[#points - 1].position, points[#points].position
         local ax, ay, bx, by = b.x - a.x, b.y - a.y, p.x - b.x, p.y - b.y
-        -- Exact collinearity never removes a real shallow corner at a large
-        -- coordinate or enlarges a zero-clearance path's corridor.
         if ax * by - ay * bx ~= 0 or ax * bx + ay * by <= 0 then break end
         current = points[#points]
         points[#points] = nil
@@ -162,10 +158,10 @@ local function collapse(path, distances)
   return points
 end
 
--- Bounded Douglas-Peucker chunks replace short grid staircases by chords.
--- The original subpath stays inside the convex tube of each accepted chord.
--- Its projection continuously covers that chord from end to end, so every
--- chord point is also within the recorded error of the original subpath.
+-- Bounded Douglas-Peucker replaces grid staircases by chords. First try the
+-- whole path as one span so long diagonal staircases do not retain 64-node
+-- chunk seams; when refinement budget is small or exhausted, fixed 64-node
+-- chunks still compress in one linear pass without charging optional work.
 local function simplify(points, clearance, protected, work)
   if #points < 3 or clearance <= 0 then return points end
   protected = protected or {}
@@ -177,14 +173,12 @@ local function simplify(points, clearance, protected, work)
     end
   end
   local result = {points[1]}
-  for first = 1, #points - 1, SIMPLIFY_NODES do
-    local stack = {{first, math.min(first + SIMPLIFY_NODES, #points), true}}
+  local chunk_size = (#points <= 512 and work.limit >= #points) and (#points - 1) or SIMPLIFY_NODES
+  for first = 1, #points - 1, chunk_size do
+    local stack = {{first, math.min(first + chunk_size, #points), true}}
     while #stack > 0 do
       local range = table.remove(stack)
       local from, to = range[1], range[2]
-      -- One chord scan per fixed-size chunk is linear preprocessing. Only
-      -- recursive refinement costs extra search work. Keep exact legs when
-      -- that work runs out, but still compress later easy chunks in one pass.
       if not range[3] and not spend(work, to - from + 2) then
         for index = from + 1, to do result[#result + 1] = points[index] end
       else
@@ -211,6 +205,36 @@ local function simplify(points, clearance, protected, work)
       end
     end
   end
+  -- Post-pass for compact paths: top-down DP can split at an intermediate corner
+  -- whose distance to the end-to-end chord is slightly larger than the true corner
+  -- (e.g. grid-jog+90 with a 150-tile approach). Collapse any un-protected
+  -- adjacent simplified legs whose combined chord stays within clearance.
+  if #points <= SIMPLIFY_NODES and #result >= 3 and active(work) then
+    local idx = 2
+    while idx <= #result - 1 and active(work) do
+      local prev_pt, cur_pt, next_pt = result[idx - 1], result[idx], result[idx + 1]
+      local from_orig, to_orig = prev_pt.original_index, next_pt.original_index
+      if not protected[cur_pt.original_index] and to_orig > from_orig + 1
+          and spend(work, to_orig - from_orig + 2) then
+        local a, b = prev_pt.position, next_pt.position
+        local maximum, forced = 0, false
+        for orig_i = from_orig + 1, to_orig - 1 do
+          if protected[orig_i] then forced = true; break end
+          local p = points[orig_i].position
+          local err = segment_distance_sq(p.x, p.y, a, b)
+          if err > maximum then maximum = err end
+        end
+        if not forced and not (a.x == b.x and a.y == b.y) and maximum <= clearance * clearance then
+          next_pt.incoming_error = math.sqrt(maximum)
+          table.remove(result, idx)
+        else
+          idx = idx + 1
+        end
+      else
+        idx = idx + 1
+      end
+    end
+  end
   return result
 end
 
@@ -218,8 +242,6 @@ local function arc_coordinates(segment, t)
   if t == 0 then return segment.a.x, segment.a.y elseif t == 1 then return segment.b.x, segment.b.y end
   local angle = math.abs(segment.sweep) * t
   local sign = segment.sweep > 0 and 1 or -1
-  -- Local tangent coordinates avoid subtracting two huge circle coordinates
-  -- when a shallow turn has a very large radius.
   local along = segment.radius * math.sin(angle)
   local across = segment.radius * 2 * math.sin(angle / 2) ^ 2 * sign
   local ux, uy = segment.tangent.x, segment.tangent.y
@@ -240,12 +262,8 @@ local function fillet(before, vertex, after, clearance)
   local cross, dot = ux * vy - uy * vx, clamp(ux * vx + uy * vy, -1, 1)
   local sweep = atan2(cross, dot)
   local angle = math.abs(sweep)
-  -- A reversal has no unique inside and no nonzero tangent fillet.
   if angle == 0 or math.pi - angle < 0.00000001 then return nil end
   local tangent_half = math.tan(angle / 2)
-  -- On the first half of the arc the nearest incoming-leg projection lies
-  -- between its tangent point and the vertex; on the second half the outgoing
-  -- leg does. The maximum distance to that nearer leg is R*(1-cos(angle/2)).
   local radius_limit = clearance / (2 * math.sin(angle / 4) ^ 2)
   local trim = math.min(radius_limit * tangent_half, incoming / 2, outgoing / 2)
   local radius = trim / tangent_half
@@ -262,11 +280,6 @@ local function fillet(before, vertex, after, clearance)
     source_start = before.index, source_end = after.index}
 end
 
--- A distance to a finite polyline is 1-Lipschitz. Every arc point is at most
--- half a sample interval's arc length from a sample; the sampled maximum plus
--- that half interval therefore bounds the ENTIRE arc, not just its samples.
--- Check against the original, unsimplified legs, so DP error cannot be spent
--- again. A fixed per-plan work budget rejects uncertain or expensive merges.
 local function certify(arc, original, first, last, clearance, work)
   local safe, bound = certify_pieces({arc}, original, first, last, clearance, work)
   if safe then arc.certificate_error = bound end
@@ -294,20 +307,24 @@ local function merged_fillet(points, corners, original, first, last, clearance, 
   local ux, uy, vx, vy = (b.x - a.x) / incoming, (b.y - a.y) / incoming,
     (d.x - c.x) / outgoing, (d.y - c.y) / outgoing
   local cross = ux * vy - uy * vx
+  if math.abs(cross) < 1e-9 then return nil end
   local dx, dy = c.x - b.x, c.y - b.y
   local to_vertex = (dx * vy - dy * vx) / cross
   local from_vertex = (ux * dy - uy * dx) / cross
   if to_vertex < 0 or from_vertex < 0 then return nil end
   local tangent_half = math.tan(angle / 2)
   local radius_limit = clearance / (2 * math.sin(angle / 4) ^ 2)
-  -- Try the full radius, then leave a little more room for certification.
-  for _, share in ipairs({1, .95}) do
-    local trim = math.min(radius_limit * share * tangent_half,
-      to_vertex + incoming / 2, from_vertex + outgoing / 2)
+  local max_trim = math.min(to_vertex + incoming / 2, from_vertex + outgoing / 2)
+  local min_trim = math.max(to_vertex, from_vertex)
+  if max_trim < min_trim then return nil end
+  -- For 2-corner chamfers, also try wider shares when the chamfer shortcut
+  -- pushes the exterior vertex inward. Keep 3+ corner merges strict so a
+  -- 4-corner 180-deg hairpin never partially merges 3 corners at high margin.
+  local shares = (last == first + 1) and {1, .95, 1.25, 1.5, 1.8, 2.2} or {1, .95}
+  for _, share in ipairs(shares) do
+    local trim = math.min(radius_limit * share * tangent_half, max_trim)
     local radius = trim / tangent_half
-    -- Endpoints must stay on the original exterior chords. Half-leg trims
-    -- leave their other halves to neighboring fillets without overlap.
-    if trim >= math.max(to_vertex, from_vertex) and radius > largest then
+    if trim >= min_trim and radius > largest then
       local sign = sweep > 0 and 1 or -1
       local entry_trim = trim == to_vertex + incoming / 2 and incoming / 2 or trim - to_vertex
       local exit_trim = trim == from_vertex + outgoing / 2 and outgoing / 2 or trim - from_vertex
@@ -326,14 +343,41 @@ local function merged_fillet(points, corners, original, first, last, clearance, 
 end
 
 local function merge_corners(points, corners, original, clearance, work)
+  local function ensure_corner(idx)
+    if idx < 2 or idx > #points - 1 then return nil end
+    local c = corners[idx]
+    if c == nil then
+      if not construct(work, 4) then return nil end
+      c = fillet(points[idx - 1], points[idx], points[idx + 1], clearance)
+      corners[idx] = c or false
+    end
+    return c or nil
+  end
   local first = 2
   while first < #points - 1 and active(work) do
-    local merged
+    local best
     for last = math.min(first + MERGE_CORNERS - 1, #points - 1), first + 1, -1 do
-      merged = merged_fillet(points, corners, original, first, last, clearance, work)
-      if merged then break end
+      local merged = merged_fillet(points, corners, original, first, last, clearance, work)
+      if merged then
+        -- Do not swallow all but the final corner of a same-sign cluster if
+        -- that final corner has a tight fillet and no same-sign partner after
+        -- it (e.g. 4-corner 180-deg native-hairpin at margins 3, 4, 5).
+        local next_idx = last + 1
+        local next_c = ensure_corner(next_idx)
+        local strands_singleton = false
+        if next_c and next_c.sweep * merged.sweep > 0 and next_c.radius < merged.radius * 0.55 then
+          local after_next = ensure_corner(next_idx + 1)
+          if not (after_next and after_next.sweep * merged.sweep > 0) then
+            strands_singleton = true
+          end
+        end
+        if not strands_singleton then
+          best = merged
+          break
+        end
+      end
     end
-    if merged then corners[first], first = merged, merged.last_corner + 1 else first = first + 1 end
+    if best then corners[first], first = best, best.last_corner + 1 else first = first + 1 end
   end
 end
 
@@ -348,26 +392,17 @@ local function arc_from(start, tangent, radius, sweep)
   return arc, {x = tangent.x * cosine - tangent.y * sine, y = tangent.y * cosine + tangent.x * sine}
 end
 
--- Whether a racing arc of radius R fits the half leg: the gentle arc that
--- swings out from the centreline at the leg's middle must be no tighter
--- than R where it meets the main circle.
 local function racing_fits(radius, half, clearance, tangent_half)
   local run = half - (radius - clearance) * tangent_half
   return run >= 0 and run * run >= 4 * radius * clearance - clearance * clearance
 end
 
--- A racing line round one corner. The fillet above cuts only the inside of
--- the corner; the corridor is as wide on the outside. Swinging out to its
--- outer edge before and after the corner, and in to the inner edge at the
--- apex, roughly doubles the radius. In local coordinates, the corner at the
--- origin turning left by φ from the +x axis, the main circle touches the
--- outer edge of both legs and passes within the clearance of the corner:
--- R(1 - cos(φ/2)) <= 2c, centred at (-(R - c) tan(φ/2), R - c). A gentle arc
--- turning the other way joins it from the middle of each leg, tangent to the
--- centreline there, so the racing line never overlaps a neighbouring corner.
--- Those arcs stay within c of their own leg, beside it; the main arc is
--- certified against the original path.
-local function racing(before, vertex, after, clearance, certified_clearance, original, work, minimum)
+local function racing(before, vertex, after, clearance, certified_clearance, original, work, minimum, target_radius, certify_all)
+  -- When the inside fillet already reaches the vehicle's top-speed critical
+  -- radius, swinging outside only adds path length for zero speed gain.
+  if target_radius and target_radius < math.huge and minimum >= target_radius * 0.995 then
+    return nil
+  end
   if not construct(work, 24) then return nil end
   if clearance <= 0 then return nil end
   local a, b, c = before.position, vertex.position, after.position
@@ -378,8 +413,11 @@ local function racing(before, vertex, after, clearance, certified_clearance, ori
   local turn = math.abs(atan2(cross, dot))
   if turn < 0.001 or math.pi - turn < 0.001 then return nil end
   local sign = cross > 0 and 1 or -1
-  -- Leave room for the certificate's sampling interval.
   local room = clearance * RACING_SHARE
+  if target_radius and target_radius < math.huge then
+    local needed_room = target_radius * 1.03 * (2 * math.sin(turn / 4) ^ 2) * 0.5
+    room = math.min(room, math.max(clearance * 0.5, needed_room))
+  end
   local tangent_half = math.tan(turn / 2)
   local half_in, half_out = incoming / 2, outgoing / 2
   local function fits(radius)
@@ -395,7 +433,6 @@ local function racing(before, vertex, after, clearance, certified_clearance, ori
     end
   end
   local radius = low
-  -- Gentle arcs as wide as the half legs allow, and the angle each swings out.
   local function swing(half)
     local run = half - (radius - room) * tangent_half
     local gentle = (run * run - 2 * radius * room + room * room) / (2 * room)
@@ -408,11 +445,14 @@ local function racing(before, vertex, after, clearance, certified_clearance, ori
   local main
   main, heading = arc_from(first.b, heading, radius, sign * (turn + entry_angle + exit_angle))
   local last = arc_from(main.b, heading, exit_radius, -sign * exit_angle)
-  if not certify(main, original, before.original_index, after.original_index, certified_clearance, work) then
+  if certify_all then
+    if not certify_pieces({first, main, last}, original, before.original_index, after.original_index,
+        certified_clearance, work) then
+      return nil
+    end
+  elseif not certify(main, original, before.original_index, after.original_index, certified_clearance, work) then
     return nil
   end
-  -- Map each joint to where it projects onto its own leg, so the original
-  -- path distance stays close to the curve and the apex maps to the corner.
   local function source_in(back) return vertex.source - back / incoming * (vertex.source - before.source) end
   local function source_out(ahead) return vertex.source + ahead / outgoing * (after.source - vertex.source) end
   local entry = source_in(math.max(0, -((first.b.x - b.x) * ux + (first.b.y - b.y) * uy)))
@@ -453,7 +493,6 @@ certify_pieces = function(pieces, original, first, last, clearance, work)
   local edges = last - first
   if edges <= 0 or edges > MERGE_EDGES or clearance <= 0 then return false end
   local function sample(piece, t)
-    -- Trigonometry, temporary vectors and distance checks all count.
     if not spend(work, edges + 4) then return nil end
     local x, y = piece_coordinates(piece, t)
     local values, nearest = {}, math.huge
@@ -484,9 +523,6 @@ certify_pieces = function(pieces, original, first, last, clearance, work)
       local bound = (d0.nearest + d1.nearest + h) / 2
       local angle = piece.radius and math.abs(piece.sweep) * (high - low) or 0
       if bound > allowance and angle <= math.pi then
-        -- A finite segment's radius-r tube is convex. A chord whose BOTH
-        -- endpoints lie in the SAME tube stays in it; a circular subarc
-        -- lies within its sagitta of that chord. Pair edges before taking min.
         local same_edge = math.huge
         for edge = 1, edges do same_edge = math.min(same_edge, math.max(d0[edge], d1[edge])) end
         local sagitta = piece.radius and piece.radius * 2 * math.sin(angle / 4) ^ 2 or 0
@@ -507,10 +543,6 @@ certify_pieces = function(pieces, original, first, last, clearance, work)
   return true, maximum
 end
 
--- Arc, straight, arc from p0 heading t0 to p1 heading t1, both arcs of the
--- given radii, the first turning `first_turn` (1 left, -1 right) and the
--- second `second_turn`. Optional second_radius permits a gentler correction.
--- Nil when the arcs would loop or cannot connect.
 local function arc_line_arc(p0, t0, p1, t1, radius, first_turn, second_turn, second_radius)
   second_radius = second_radius or radius
   local c0 = {x = p0.x - t0.y * first_turn * radius, y = p0.y + t0.x * first_turn * radius}
@@ -535,7 +567,6 @@ local function arc_line_arc(p0, t0, p1, t1, radius, first_turn, second_turn, sec
   if math.abs(first_sweep) * radius > 1e-9 then pieces[#pieces + 1] = (arc_from(p0, t0, radius, first_sweep)) end
   if straight > 1e-9 then pieces[#pieces + 1] = line_piece(q0, q1) end
   if math.abs(second_sweep) * second_radius > 1e-9 then pieces[#pieces + 1] = (arc_from(q1, w, second_radius, second_sweep)) end
-  -- Chain exactly: each piece starts where the previous one ended.
   for index = 2, #pieces do
     local previous, piece = pieces[index - 1], pieces[index]
     if distance(previous.b, piece.a) > 1e-6 then return nil end
@@ -556,11 +587,7 @@ local function smallest_radius(corner)
   return smallest
 end
 
--- A lane shift: two opposite corners joined by a short leg. The curve stays
--- on the incoming leg's centreline, crosses the middle of the short leg on a
--- line flatter than it, and returns to the outgoing leg's centreline, with
--- the widest fillets that fit at both ends. The flatter the crossing, the
--- wider the fillets, until the line strays too far from the short leg.
+-- A lane shift or S-bend: two opposite corners joined by a short or medium leg.
 local function lane_shift(p0, t0, p1, t1, entry, exit, fraction, share)
   local m = {x = exit.x - entry.x, y = exit.y - entry.y}
   local middle_length = math.sqrt(m.x * m.x + m.y * m.y)
@@ -570,7 +597,6 @@ local function lane_shift(p0, t0, p1, t1, entry, exit, fraction, share)
   local angle = delta * fraction
   local w = {x = t0.x * math.cos(angle) - t0.y * math.sin(angle), y = t0.y * math.cos(angle) + t0.x * math.sin(angle)}
   local j = {x = (entry.x + exit.x) / 2, y = (entry.y + exit.y) / 2}
-  -- Where the crossing line meets each leg's line: base + direction * along.
   local function meet(base, direction)
     local cross = direction.x * w.y - direction.y * w.x
     if math.abs(cross) < 1e-12 then return nil end
@@ -604,21 +630,183 @@ local function lane_shift(p0, t0, p1, t1, entry, exit, fraction, share)
   end
   return pieces, math.min(first_radius, second_radius)
 end
+-- Outer-wall S-bend across two opposite 90-degree corners (first, first+1) with
+-- parallel incoming and outgoing legs: swings to the outer corridor wall on the
+-- incoming and outgoing legs and connects the two main circles directly across
+-- the middle leg via arc_line_arc, eliminating the mid = 10..30 dead zone.
+local function sbend_racing(before, entry, exit, after, clearance, original, work, minimum, target_radius)
+  if target_radius and target_radius < math.huge and minimum >= target_radius * 0.985 then
+    return nil
+  end
+  local a, b, c, d = before.position, entry.position, exit.position, after.position
+  local incoming, middle, outgoing = distance(a, b), distance(b, c), distance(c, d)
+  if incoming <= 0 or middle <= 0 or outgoing <= 0 then return nil end
+  local u = {x = (b.x - a.x) / incoming, y = (b.y - a.y) / incoming}
+  local m = {x = (c.x - b.x) / middle, y = (c.y - b.y) / middle}
+  local v = {x = (d.x - c.x) / outgoing, y = (d.y - c.y) / outgoing}
+  -- Only apply to parallel-leg S-bends (incoming || outgoing, perpendicular middle leg).
+  if u.x * v.x + u.y * v.y < 0.98 or math.abs(u.x * m.x + u.y * m.y) > 0.1 then
+    return nil
+  end
+  local cross1 = u.x * m.y - u.y * m.x
+  local cross2 = m.x * v.y - m.y * v.x
+  if cross1 * cross2 >= 0 then return nil end
+  local first_turn = cross1 > 0 and 1 or -1
+  local second_turn = cross2 > 0 and 1 or -1
+  local half_in, half_out = incoming / 2, outgoing / 2
+  local p0 = {x = b.x - u.x * half_in, y = b.y - u.y * half_in}
+  local p1 = {x = c.x + v.x * half_out, y = c.y + v.y * half_out}
+  local cap = (target_radius and target_radius < math.huge) and math.max(target_radius * 1.05, minimum * RACING_GAIN)
+    or math.huge
 
--- One curve across corners first..last, from the middle of the leg before
--- them to the middle of the leg after, so neighbouring corners keep their
--- halves. Neither corner of a lane shift round an obstacle can use more than
--- half of the short leg between them, but a curve across both can. Other
--- spans try arc, straight, arc paths from wide to tight. The widest curve
--- certified against the original path replaces the corners when it is
--- clearly wider than every curve it replaces.
-local function bridge(points, corners, covered, first, last, clearance, original, work)
+  local best_pieces, best_radius
+  for _, share in ipairs({.99, .97, .94, .90}) do
+    local room = clearance * share
+    local low_r = math.max(minimum * RACING_GAIN, room * 1.5)
+    local high_r = math.min(cap, 2 * room / (2 * math.sin(math.pi / 8) ^ 2))
+    if high_r > low_r then
+      local function geom_fits(r)
+        local back = room + 2 * math.sqrt(math.max(0, room * (r - room)))
+        local min_run = math.sqrt(math.max(0, 4 * r * room - room * room))
+        if half_in - back < min_run or half_out - back < min_run then return false end
+        local dx = 2 * back
+        local dy = middle - 2 * (r - room)
+        return dx * dx + dy * dy > 4 * r * r + 1e-4
+      end
+      local peak_r
+      if geom_fits(high_r) then
+        peak_r = high_r
+      elseif geom_fits(low_r) then
+        local lo, hi = low_r, high_r
+        for _ = 1, 16 do
+          local mid_r = (lo + hi) * 0.5
+          if geom_fits(mid_r) then lo = mid_r else hi = mid_r end
+        end
+        peak_r = lo
+      end
+      if peak_r and peak_r > math.max(minimum * RACING_GAIN, best_radius or 0) then
+        for _, r_scale in ipairs({1.0, 0.985, 0.96}) do
+          local radius = peak_r * r_scale
+          if radius <= math.max(minimum * RACING_GAIN, best_radius or 0) then break end
+          local back_main = room + 2 * math.sqrt(math.max(0, room * (radius - room)))
+          local min_run = math.sqrt(math.max(0, 4 * radius * room - room * room))
+          local run_in, run_out = half_in - back_main, half_out - back_main
+          if run_in >= min_run and run_out >= min_run then
+            if not construct(work, 16) then return best_pieces, best_radius end
+            local gentle_in = (run_in * run_in - 2 * radius * room + room * room) / (2 * room)
+            local angle_in = math.pi / 2 - atan2(radius - room + gentle_in, run_in)
+            local gentle_out = (run_out * run_out - 2 * radius * room + room * room) / (2 * room)
+            local angle_out = math.pi / 2 - atan2(radius - room + gentle_out, run_out)
+            local first_arc, h0 = arc_from(p0, u, gentle_in, -first_turn * angle_in)
+            local rev_last, rev_h1 = arc_from(p1, {x = -v.x, y = -v.y}, gentle_out, second_turn * angle_out)
+            local q1 = rev_last.b
+            local h1 = {x = -rev_h1.x, y = -rev_h1.y}
+            local mid_pieces = arc_line_arc(first_arc.b, h0, q1, h1, radius, first_turn, second_turn)
+            if mid_pieces then
+              local last_arc = arc_from(q1, h1, gentle_out, -second_turn * angle_out)
+              local pieces = {first_arc}
+              for _, mp in ipairs(mid_pieces) do pieces[#pieces + 1] = mp end
+              pieces[#pieces + 1] = last_arc
+              local ok = true
+              for index = 2, #pieces do
+                local prev, cur = pieces[index - 1], pieces[index]
+                if distance(prev.b, cur.a) > 1e-5 then ok = false; break end
+                cur.a = copy(prev.b)
+                if cur.kind == "line" then pieces[index] = line_piece(cur.a, cur.b) end
+              end
+              if ok and distance(pieces[#pieces].b, p1) <= 1e-5 then
+                local min_piece_r = math.huge
+                for _, pc in ipairs(pieces) do
+                  if pc.radius and pc.radius < min_piece_r then min_piece_r = pc.radius end
+                end
+                if min_piece_r > math.max(minimum * RACING_GAIN, best_radius or 0)
+                    and certify_pieces(pieces, original, before.original_index, after.original_index, clearance, work) then
+                  best_pieces, best_radius = pieces, min_piece_r
+                  break
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    if best_pieces then break end
+  end
+  return best_pieces, best_radius
+end
+
+-- Outer-wall 180-degree U-turn / hairpin across two same-sign corners (or two
+-- adjacent merged chamfer groups). Uses the outer corridor walls of the
+-- entry, middle, and exit legs to achieve R ≈ gap/2 + clearance * share,
+-- splitting the main turn into two sub-arcs of sweep < pi for certification.
+local function uturn_racing(before, entry, exit, after, clearance, original, work, minimum, target_radius)
+  if target_radius and target_radius < math.huge and minimum >= target_radius * 0.985 then
+    return nil
+  end
+  local a, b, c, d = before.position, entry.position, exit.position, after.position
+  local incoming, gap, outgoing = distance(a, b), distance(b, c), distance(c, d)
+  if incoming <= 0 or gap <= 0 or outgoing <= 0 then return nil end
+  local u = {x = (b.x - a.x) / incoming, y = (b.y - a.y) / incoming}
+  local m = {x = (c.x - b.x) / gap, y = (c.y - b.y) / gap}
+  local v = {x = (d.x - c.x) / outgoing, y = (d.y - c.y) / outgoing}
+  local cross1, dot1 = u.x * m.y - u.y * m.x, clamp(u.x * m.x + u.y * m.y, -1, 1)
+  local cross2, dot2 = m.x * v.y - m.y * v.x, clamp(m.x * v.x + m.y * v.y, -1, 1)
+  if cross1 * cross2 <= 0 then return nil end
+  local sweep1, sweep2 = atan2(cross1, dot1), atan2(cross2, dot2)
+  local total_turn = math.abs(sweep1 + sweep2)
+  -- Trigger for U-turns / hairpins (~135 to ~195 degrees total turn).
+  if total_turn < math.pi * 0.75 or total_turn > math.pi * 1.1 then return nil end
+  local sign = cross1 > 0 and 1 or -1
+  local half_in, half_out = incoming / 2, outgoing / 2
+  local p0 = {x = b.x - u.x * half_in, y = b.y - u.y * half_in}
+  local p1 = {x = c.x + v.x * half_out, y = c.y + v.y * half_out}
+
+  -- For exact 180-deg parallel-leg hairpins (u dot v ≈ -1, u perp m):
+  if math.abs(total_turn - math.pi) < 0.08 and math.abs(u.x * m.x + u.y * m.y) < 0.08 then
+    for _, share in ipairs({.92, .85, .75, .62}) do
+      local room = clearance * share
+      local radius = gap * 0.5 + room
+      if radius <= minimum * RACING_GAIN then break end
+      local back_main = radius - room
+      local min_run = math.sqrt(math.max(0, 4 * radius * room - room * room))
+      local run_in = half_in - back_main
+      local run_out = half_out - back_main
+      if back_main >= 0 and run_in >= min_run and run_out >= min_run then
+        if not construct(work, 20) then return nil end
+        local gentle_in = (run_in * run_in - 2 * radius * room + room * room) / (2 * room)
+        local angle_in = math.pi / 2 - atan2(radius - room + gentle_in, run_in)
+        local gentle_out = (run_out * run_out - 2 * radius * room + room * room) / (2 * room)
+        local angle_out = math.pi / 2 - atan2(radius - room + gentle_out, run_out)
+        local first_arc, h0 = arc_from(p0, u, gentle_in, -sign * angle_in)
+        local main_sweep = sign * (math.pi + angle_in + angle_out)
+        local main1, h_mid = arc_from(first_arc.b, h0, radius, main_sweep * 0.5)
+        local main2, h1 = arc_from(main1.b, h_mid, radius, main_sweep * 0.5)
+        local last_arc = arc_from(main2.b, h1, gentle_out, -sign * angle_out)
+        if distance(last_arc.b, p1) <= 1e-4 then
+          last_arc.b = copy(p1)
+          local pieces = {first_arc, main1, main2, last_arc}
+          local min_r = math.min(radius, gentle_in, gentle_out)
+          if min_r > minimum * RACING_GAIN
+              and certify_pieces(pieces, original, before.original_index, after.original_index, clearance, work) then
+            return pieces, min_r
+          end
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function bridge(points, corners, covered, first, last, clearance, original, work, target_radius)
   if not spend(work, 16) then return nil end
   local before, after = points[first - 1], points[last + 1]
   local entry, exit = points[first], points[last]
   local current = math.huge
   for index = first, last do
     if corners[index] or not covered[index] then current = math.min(current, smallest_radius(corners[index])) end
+  end
+  if target_radius and target_radius < math.huge and current >= target_radius * 0.985 then
+    return nil
   end
   local incoming, outgoing = distance(before.position, entry.position), distance(exit.position, after.position)
   local t0 = {x = (entry.position.x - before.position.x) / incoming, y = (entry.position.y - before.position.y) / incoming}
@@ -638,8 +826,8 @@ local function bridge(points, corners, covered, first, last, clearance, original
   end
   local best, best_radius
   if last == first + 1 and first_turn ~= second_turn then
-    for _, fraction in ipairs({.1, .2, .3, .45, .6, .8}) do
-      for _, share in ipairs({1, .5}) do
+    for _, fraction in ipairs({.1, .2, .3, .45, .6, .75, .85}) do
+      for _, share in ipairs({1, .88, .75, .5}) do
         if not construct(work, 16) then break end
         local pieces, radius = lane_shift(p0, t0, p1, t1, entry.position, exit.position, fraction, share)
         if pieces and radius > minimum and (not best_radius or radius > best_radius) and certified(pieces)
@@ -648,6 +836,25 @@ local function bridge(points, corners, covered, first, last, clearance, original
           break
         end
       end
+    end
+    -- If inside lane_shift falls short of target_radius and the shared middle
+    -- leg bottlenecks the individual single-corner racing lines (mid = 10..30),
+    -- try the outer-wall S-bend solver.
+    local full_single_r = 2 * clearance * RACING_SHARE / (2 * math.sin(math.pi / 8) ^ 2)
+    if current < full_single_r * 0.99
+        and (not best_radius or best_radius < math.min(target_radius or math.huge, full_single_r * 0.99)) then
+      local sb_pieces, sb_radius = sbend_racing(before, entry, exit, after, clearance, original, work,
+        math.max(current, best_radius or 0), target_radius)
+      if sb_pieces and sb_radius and (not best_radius or sb_radius > best_radius)
+          and spend(work, #sb_pieces * 4 + 4) then
+        best, best_radius = sb_pieces, sb_radius
+      end
+    end
+  elseif first_turn == second_turn then
+    local ut_pieces, ut_radius = uturn_racing(before, entry, exit, after, clearance, original, work,
+      current, target_radius)
+    if ut_pieces and ut_radius and spend(work, #ut_pieces * (last - first + 2) + 4) then
+      best, best_radius = ut_pieces, ut_radius
     end
   end
   local radius = distance(p0, p1) * 2
@@ -660,7 +867,6 @@ local function bridge(points, corners, covered, first, last, clearance, original
     radius = radius * .7
   end
   if not best then return nil end
-  -- Map each joint to the nearest leg, keeping original distances monotonic.
   local source = (before.source + entry.source) / 2
   local start = source
   for _, piece in ipairs(best) do
@@ -683,18 +889,124 @@ local function bridge(points, corners, covered, first, last, clearance, original
     path_start = start, path_end = best[#best].path_end, first_corner = first, last_corner = last}
 end
 
--- Bridges lane shifts first, those that widen their corners most first:
--- they are the commonest bottleneck in pathfinder routes. Then bridges the
--- tightest remaining corners, choosing for each the widest curve across it
--- and up to BRIDGE_CORNERS - 1 neighbours, so the work budget goes to the
--- bottlenecks that set the speed.
-local function bridge_corners(points, corners, covered, clearance, original, work)
+-- 4-corner obstacle detour bridge (+turn, -turn, -turn, +turn): pulls the
+-- intermediate plateau midpoint inward by up to 0.85 * clearance and connects
+-- p0 -> p_mid -> p1 via two symmetric certified lane_shift curves so the detour
+-- cuts corner-to-corner with wide radius instead of returning to the centreline.
+local function detour_bridge(points, corners, covered, first, clearance, original, work)
+  local last = first + 3
+  if last > #points - 1 then return nil end
+  local before, c1, c2, c3, c4, after = points[first - 1], points[first], points[first + 1],
+    points[first + 2], points[last], points[last + 1]
+  local function turn_dir(p_a, p_b, p_c)
+    local cross = (p_b.x - p_a.x) * (p_c.y - p_b.y) - (p_b.y - p_a.y) * (p_c.x - p_b.x)
+    return cross > 1e-6 and 1 or (cross < -1e-6 and -1 or 0)
+  end
+  local t1 = turn_dir(before.position, c1.position, c2.position)
+  local t2 = turn_dir(c1.position, c2.position, c3.position)
+  local t3 = turn_dir(c2.position, c3.position, c4.position)
+  local t4 = turn_dir(c3.position, c4.position, after.position)
+  if t1 == 0 or t2 ~= -t1 or t3 ~= t2 or t4 ~= t1 then return nil end
+
+  local incoming = distance(before.position, c1.position)
+  local step_in = distance(c1.position, c2.position)
+  local plateau = distance(c2.position, c3.position)
+  local step_out = distance(c3.position, c4.position)
+  local outgoing = distance(c4.position, after.position)
+  if incoming <= 0 or step_in <= 0 or plateau < clearance * 4 or step_out <= 0 or outgoing <= 0 then
+    return nil
+  end
+  -- Only pull flat top plateaus where the step height is modest (e.g. detour-10)
+  -- and incoming/outgoing legs are long enough for wide S-bends.
+  if step_in > plateau * 0.85 or step_out > plateau * 0.85 or incoming < plateau or outgoing < plateau then
+    return nil
+  end
+  local u0 = {x = (c1.position.x - before.position.x) / incoming, y = (c1.position.y - before.position.y) / incoming}
+  local u_plat = {x = (c3.position.x - c2.position.x) / plateau, y = (c3.position.y - c2.position.y) / plateau}
+  local u1 = {x = (after.position.x - c4.position.x) / outgoing, y = (after.position.y - c4.position.y) / outgoing}
+  if u0.x * u_plat.x + u0.y * u_plat.y < 0.98 or u1.x * u_plat.x + u1.y * u_plat.y < 0.98 then
+    return nil
+  end
+
+  local current = math.huge
+  for index = first, last do
+    if corners[index] or not covered[index] then current = math.min(current, smallest_radius(corners[index])) end
+  end
+  local p0 = {x = c1.position.x - u0.x * incoming / 2, y = c1.position.y - u0.y * incoming / 2}
+  local p1 = {x = c4.position.x + u1.x * outgoing / 2, y = c4.position.y + u1.y * outgoing / 2}
+  -- Inward normal of the plateau (pointing toward the inside of turns t2, t3):
+  local n_in = {x = -u_plat.y * t2, y = u_plat.x * t2}
+
+  local best_pieces, best_radius
+  for _, pull_share in ipairs({.48, .58, .72, .85}) do
+    local pull = math.min(clearance * pull_share, step_in * 0.45, step_out * 0.45)
+    local c2_s = {x = c2.position.x + n_in.x * pull, y = c2.position.y + n_in.y * pull}
+    local c3_s = {x = c3.position.x + n_in.x * pull, y = c3.position.y + n_in.y * pull}
+    local p_mid = {x = (c2_s.x + c3_s.x) * 0.5, y = (c2_s.y + c3_s.y) * 0.5}
+    for _, frac in ipairs({.15, .22, .3, .45, .6, .75}) do
+      for _, share in ipairs({1, .75, .5}) do
+        if not construct(work, 16) then break end
+        local left_pieces, left_r = lane_shift(p0, u0, p_mid, u_plat, c1.position, c2_s, frac, share)
+        local right_pieces, right_r = lane_shift(p_mid, u_plat, p1, u1, c3_s, c4.position, frac, share)
+        if left_pieces and right_pieces then
+          local radius = math.min(left_r, right_r)
+          if radius > math.max(current * 0.95, best_radius or 0, math.min(11.0, clearance * 4)) then
+            local pieces = {}
+            for _, pc in ipairs(left_pieces) do
+              pc.on_path = nil
+              pieces[#pieces + 1] = pc
+            end
+            for _, pc in ipairs(right_pieces) do
+              pc.on_path = nil
+              pieces[#pieces + 1] = pc
+            end
+            local ok = true
+            for idx = 2, #pieces do
+              local prev, cur = pieces[idx - 1], pieces[idx]
+              if distance(prev.b, cur.a) > 1e-5 then ok = false; break end
+              cur.a = copy(prev.b)
+              if cur.kind == "line" then pieces[idx] = line_piece(cur.a, cur.b) end
+            end
+            if ok and certify_pieces(pieces, original, before.original_index, after.original_index, clearance, work)
+                and spend(work, #pieces * 4 + 4) then
+              best_pieces, best_radius = pieces, radius
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+  if not best_pieces then return nil end
+  local source = (before.source + c1.source) / 2
+  local start_src = source
+  for _, piece in ipairs(best_pieces) do
+    local nearest, nearest_source = math.huge, source
+    for idx = first - 1, last do
+      local pa, pb = points[idx], points[idx + 1]
+      local len = distance(pa.position, pb.position)
+      if len > 0 then
+        local t = clamp(((piece.b.x - pa.position.x) * (pb.position.x - pa.position.x)
+          + (piece.b.y - pa.position.y) * (pb.position.y - pa.position.y)) / (len * len), 0, 1)
+        local d = segment_distance_sq(piece.b.x, piece.b.y, pa.position, pb.position)
+        if d < nearest then nearest, nearest_source = d, pa.source + t * (pb.source - pa.source) end
+      end
+    end
+    piece.path_start, source = source, math.max(source, nearest_source)
+    piece.path_end, piece.source_start, piece.source_end = source, before.index, after.index
+  end
+  best_pieces[#best_pieces].path_end = math.max(source, (c4.source + after.source) / 2)
+  return {kind = "bridge", pieces = best_pieces, a = p0, b = best_pieces[#best_pieces].b, radius = best_radius,
+    current = current, path_start = start_src, path_end = best_pieces[#best_pieces].path_end,
+    first_corner = first, last_corner = last}
+end
+
+local function bridge_corners(points, corners, covered, clearance, original, work, target_radius)
   local count = #points
   local levels, power = 0, 1
   while power < count do power, levels = power * 2, levels + 1 end
   local sort_cost = math.ceil(count * levels / 8)
   if not spend(work, math.ceil(count / 8) + sort_cost + 16) then return end
-  -- Merged groups are units: member[index] is the group's first corner.
   local order, member, radius = {}, {}, {}
   for index = 2, #points - 1 do
     if corners[index] or not covered[index] then
@@ -718,17 +1030,23 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
     for inside = chosen.first_corner, chosen.last_corner do used[inside], corners[inside] = true, nil end
     corners[chosen.first_corner] = chosen
   end
+  for first = 2, #points - 4 do
+    if not active(work) then break end
+    if not member[first] and not member[first + 1] and not member[first + 2] and not member[first + 3]
+        and whole(first, first + 3) then
+      local det = detour_bridge(points, corners, covered, first, clearance, original, work)
+      if det then apply(det) end
+    end
+  end
   local function turn_at(index)
     local a, b, c = points[index - 1].position, points[index].position, points[index + 1].position
     return (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
   end
-  -- Failed windows cannot improve later: accepted replacements only widen
-  -- corners, and used windows are excluded by whole(). Cache failures too.
   local candidates = {}
   local function candidate(first, last)
     local key = first * (#points + 1) + last
     if candidates[key] == nil then
-      candidates[key] = bridge(points, corners, covered, first, last, clearance, original, work) or false
+      candidates[key] = bridge(points, corners, covered, first, last, clearance, original, work, target_radius) or false
     end
     return candidates[key]
   end
@@ -744,13 +1062,13 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
     end
   end
   local found = {}
-  for _, candidate in pairs(shifts) do if candidate then found[#found + 1] = candidate end end
+  for _, cand in pairs(shifts) do if cand then found[#found + 1] = cand end end
   table.sort(found, function(a, b)
     local ga, gb = a.radius / math.max(a.current, 1e-9), b.radius / math.max(b.current, 1e-9)
     return ga > gb or (ga == gb and a.first_corner < b.first_corner)
   end)
-  for _, candidate in ipairs(found) do
-    if whole(candidate.first_corner, candidate.last_corner) then apply(candidate) end
+  for _, cand in ipairs(found) do
+    if whole(cand.first_corner, cand.last_corner) then apply(cand) end
   end
   for _, index in ipairs(order) do
     if not active(work) then break end
@@ -761,8 +1079,8 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
         for first = math.max(2, index - length + 1), index do
           if not active(work) then break end
           local last = first + length - 1
-          local found = whole(first, last) and candidate(first, last)
-          if found and (not best or found.radius > best.radius) then best = found end
+          local cand = whole(first, last) and candidate(first, last)
+          if cand and (not best or cand.radius > best.radius) then best = cand end
         end
       end
       if best then apply(best) end
@@ -770,11 +1088,6 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
   end
 end
 
--- Refit complete neighboring pieces instead of committing every corner to
--- half of its legs. The objective improves both peak curvature and integrated
--- squared curvature, with a small length bound. Constant-radius arc/line/arc
--- candidates keep tangent joins and are accepted only with a certificate
--- against the ORIGINAL corridor. Search and certification work are bounded.
 local function bend_score(pieces)
   local length, energy, radius = 0, 0, math.huge
   for _, piece in ipairs(pieces) do
@@ -803,7 +1116,7 @@ local function polish_bends(plan, original, clearance, work)
     end
     return low
   end
-  for attempt = 1, 8 do
+  for _ = 1, 8 do
     if not spend(work, math.ceil(#plan.segments / 4) + 8) then break end
     local segments, bottleneck, tightest = plan.segments, nil, math.huge
     for index, piece in ipairs(segments) do
@@ -843,14 +1156,10 @@ local function polish_bends(plan, original, clearance, work)
           end
           if continuous and source_end > source_start and original_last - original_first <= MERGE_EDGES then
             local length = b.end_s - a.start_s
-            for _, gain in ipairs({2, 1.5, 1.2, 4, 8}) do
+            local window_found = false
+            for _, gain in ipairs({8, 4, 2, 1.5, 1.2}) do
               local radius = tightest * gain
-              -- A numerically empty small arc may be omitted, leaving only
-              -- the 16x circle. Its nominal radius cannot rule it out.
               if not best or radius * 16 >= best.radius then
-                -- A tiny entry correction must not inherit the main bend's
-                -- tight radius hundreds of tiles before it. Unequal circles
-                -- can spread that correction with much gentler curvature.
                 for _, radii in ipairs({{1, 1}, {16, 1}, {1, 16}}) do
                   for _, turns in ipairs({{1, 1}, {-1, -1}, {1, -1}, {-1, 1}}) do
                     if not construct(work, 8) then break end
@@ -867,6 +1176,7 @@ local function polish_bends(plan, original, clearance, work)
                         if safe then
                           best = {pieces = pieces, radius = candidate_radius, energy = candidate_energy, first = first, last = last,
                             original_first = original_first, original_last = original_last}
+                          window_found = true
                           break
                         end
                       end
@@ -874,7 +1184,7 @@ local function polish_bends(plan, original, clearance, work)
                   end
                 end
               end
-              if best then break end
+              if window_found and best.radius >= tightest * gain then break end
             end
           end
         end
@@ -889,14 +1199,12 @@ local function polish_bends(plan, original, clearance, work)
         for edge = best.original_first, best.original_last - 1 do
           local a, b = original[edge], original[edge + 1]
           local dx, dy = b.position.x - a.position.x, b.position.y - a.position.y
-          local fraction = clamp(((piece.b.x - a.position.x) * dx + (piece.b.y - a.position.y) * dy) / (dx * dx + dy * dy), 0, 1)
+          local frac = clamp(((piece.b.x - a.position.x) * dx + (piece.b.y - a.position.y) * dy) / (dx * dx + dy * dy), 0, 1)
           local d = segment_distance_sq(piece.b.x, piece.b.y, a.position, b.position)
-          if d < nearest then nearest, mapped = d, a.source + fraction * (b.source - a.source) end
+          if d < nearest then nearest, mapped = d, a.source + frac * (b.source - a.source) end
         end
         raw_source = clamp(mapped, raw_source, source_end)
         traveled = traveled + piece_length(piece)
-        -- Closest-point source can plateau on a corner. Blend a small amount
-        -- of proportional arc length so the inverse remains well conditioned.
         local finish = index == #best.pieces and source_end or source_start
           + (raw_source - source_start) * .999 + (source_end - source_start) * traveled / total_length * .001
         piece.path_start, piece.path_end = source, finish
@@ -912,11 +1220,6 @@ local function polish_bends(plan, original, clearance, work)
   plan.polish_work = work.used
 end
 
--- Endpoint heading is unconstrained: the vehicle stops there. A tiny final
--- leg must not force a tight turn merely to face along that leg. Search a
--- bounded tail for a wider circle starting tangent to the current reference
--- and ending at the exact goal, then prove the whole circle against the
--- original finite polyline. The existing route remains the safe fallback.
 local function terminal_curve(plan, original, clearance, work)
   local segments, count = plan.segments, #plan.segments
   if count == 0 then return end
@@ -944,7 +1247,6 @@ local function terminal_curve(plan, original, clearance, work)
     return {x = piece.tangent.x * math.cos(angle) - piece.tangent.y * math.sin(angle),
       y = piece.tangent.y * math.cos(angle) + piece.tangent.x * math.sin(angle)}
   end
-  -- Work backwards, so an earlier reversal cannot invalidate a later tail.
   for index = count, first_piece, -1 do
     if not active(work) then break end
     local piece = segments[index]
@@ -953,22 +1255,20 @@ local function terminal_curve(plan, original, clearance, work)
       continuous = continuous and a.x * b.x + a.y * b.y > 1 - 1e-8
     end
     if not continuous then break end
-    for _, fraction in ipairs({0, .25, .5, .75, .8125, .828125, .84375, .875, .9375, .96875}) do
+    for _, frac in ipairs({0, .25, .5, .75, .8125, .828125, .84375, .875, .9375, .96875}) do
       if not construct(work, 8) then break end
-      local start, heading = piece_point(piece, fraction), tangent(piece, fraction)
+      local start, heading = piece_point(piece, frac), tangent(piece, frac)
       local dx, dy = goal.x - start.x, goal.y - start.y
       local along, across = dx * heading.x + dy * heading.y, heading.x * dy - heading.y * dx
-      if (index < bottleneck or (index == bottleneck and fraction == 0))
+      if (index < bottleneck or (index == bottleneck and frac == 0))
           and along > 1e-8 and math.abs(across) > 1e-8 then
         local radius = (along * along + across * across) / (2 * math.abs(across))
         local sweep = 2 * atan2(math.abs(across), along) * (across > 0 and 1 or -1)
         local length = radius * math.abs(sweep)
-        local tail = plan.total_length - piece.start_s - fraction * piece.length
-        local start_source = piece.path_start + fraction * (piece.path_end - piece.path_start)
-        -- Preserve an explicit reversal at the boundary as well as inside the
-        -- replaced span. A later fraction leaves the incoming straight intact.
+        local tail = plan.total_length - piece.start_s - frac * piece.length
+        local start_source = piece.path_start + frac * (piece.path_end - piece.path_start)
         local aligned = true
-        if fraction == 0 and index > 1 then
+        if frac == 0 and index > 1 then
           local previous = tangent(segments[index - 1], 1)
           aligned = previous.x * heading.x + previous.y * heading.y > 1 - 1e-8
         end
@@ -987,7 +1287,7 @@ local function terminal_curve(plan, original, clearance, work)
             arc.b, arc.terminal = copy(goal), true
             arc.path_start, arc.path_end = start_source, plan.path_distances[#plan.path_distances]
             arc.source_start, arc.source_end = piece.source_start, #plan.path_distances
-            best = {arc = arc, index = index, fraction = fraction}
+            best = {arc = arc, index = index, fraction = frac}
           end
         end
       end
@@ -1017,8 +1317,26 @@ end
 
 ---@param path PathfinderWaypoint[]
 ---@param clearance? number usable clearance; nil/zero keeps the original polyline
+---@param work_limit? integer deterministic work budget
+---@param opts? table|fun(segments: table[]): number
 ---@return table plan
-function Trajectory.build(path, clearance, work_limit, score)
+function Trajectory.build(path, clearance, work_limit, opts)
+  local score, target_radius
+  if type(opts) == "function" then
+    score = opts
+  elseif type(opts) == "table" then
+    score = opts.score
+    target_radius = opts.target_radius
+    if not target_radius and opts.model then
+      local m = opts.model
+      local v_top = opts.v_max or m.v_max or math.huge
+      if v_top < math.huge and m.rotation and m.rotation > 0 then
+        local rs = m.radius_safety or 0.9
+        target_radius = (m.tank and v_top or math.sqrt(v_top)) / (TAU * m.rotation * rs)
+      end
+    end
+  end
+
   local shared = budget(math.max(0, math.min(Trajectory.WORK_LIMIT, work_limit or Trajectory.WORK_LIMIT)))
   local distances = {}
   local plan = {segments = {}, total_length = 0, path_distances = distances,
@@ -1030,8 +1348,6 @@ function Trajectory.build(path, clearance, work_limit, score)
   local corners = {}
   if clearance and clearance > 0 then
     local work, racing_work = budget(MERGE_WORK, shared), budget(RACING_WORK, shared)
-    -- Preserve certified chamfers before DP can erase one end and change its
-    -- exterior headings. Their exterior chords remain exact through DP.
     local original_corners = {}
     merge_corners(original, original_corners, original, clearance, work)
     local protected, merged, original_cursor = {}, {}, 2
@@ -1053,7 +1369,6 @@ function Trajectory.build(path, clearance, work_limit, score)
       group.arc.last_corner = last
       corners[first] = group.arc
       for skip = first, last do covered[skip] = true end
-      -- A racing line round the corner the exterior legs would make.
       local before, entry, exit, after = points[first - 1], points[first], points[last], points[last + 1]
       local u = {x = entry.position.x - before.position.x, y = entry.position.y - before.position.y}
       local v = {x = after.position.x - exit.position.x, y = after.position.y - exit.position.y}
@@ -1063,11 +1378,11 @@ function Trajectory.build(path, clearance, work_limit, score)
         local vertex = {position = {x = entry.position.x + u.x * along, y = entry.position.y + u.y * along}}
         local incoming = distance(before.position, vertex.position)
         vertex.source = clamp(before.source + incoming, entry.source, exit.source)
-        -- Each racing line starts at least halfway along its real leg.
         if along > 0 and incoming / 2 >= incoming - distance(before.position, entry.position)
             and distance(vertex.position, after.position) / 2
               >= distance(vertex.position, after.position) - distance(exit.position, after.position) then
-          local race = racing(before, vertex, after, clearance, clearance, original, racing_work, group.arc.radius)
+          local race = racing(before, vertex, after, clearance, clearance, original, racing_work,
+            group.arc.radius, target_radius)
           if race then
             race.last_corner, race.pieces[2].merged_corners = last, group.arc.merged_corners
             corners[first] = race
@@ -1075,13 +1390,57 @@ function Trajectory.build(path, clearance, work_limit, score)
         end
       end
     end
+    local bridge_work = budget(BRIDGE_WORK, shared)
+    -- If simplification collapsed a staircase or grid jog into a 2-corner
+    -- same-sign chamfer on `points`, try merging that chamfer into one turn.
+    local post_idx = 2
+    while post_idx < #points - 1 and active(work) do
+      if not covered[post_idx] and not covered[post_idx + 1]
+          and ((points[post_idx].incoming_error or 0) > 0 or (points[post_idx + 1].incoming_error or 0) > 0) then
+        local c1 = fillet(points[post_idx - 1], points[post_idx], points[post_idx + 1], clearance)
+        local c2 = fillet(points[post_idx], points[post_idx + 1], points[post_idx + 2], clearance)
+        if c1 and c2 and c1.sweep * c2.sweep > 0 and math.abs(c1.sweep) > 0.05 and math.abs(c2.sweep) > 0.05 then
+          local temp_corners = {[post_idx] = c1, [post_idx + 1] = c2}
+          local post_arc = merged_fillet(points, temp_corners, original, post_idx, post_idx + 1, clearance, work)
+          if post_arc then
+            post_arc.merged_corners = nil
+            corners[post_idx] = post_arc
+            covered[post_idx], covered[post_idx + 1] = true, true
+            local before, entry, exit, after = points[post_idx - 1], points[post_idx], points[post_idx + 1], points[post_idx + 2]
+            local u = {x = entry.position.x - before.position.x, y = entry.position.y - before.position.y}
+            local v = {x = after.position.x - exit.position.x, y = after.position.y - exit.position.y}
+            local cross = u.x * v.y - u.y * v.x
+            if cross ~= 0 then
+              local along = ((exit.position.x - entry.position.x) * v.y - (exit.position.y - entry.position.y) * v.x) / cross
+              local vertex = {position = {x = entry.position.x + u.x * along, y = entry.position.y + u.y * along}}
+              local incoming = distance(before.position, vertex.position)
+              vertex.source = clamp(before.source + incoming, entry.source, exit.source)
+              if along > 0 and incoming / 2 >= incoming - distance(before.position, entry.position)
+                  and distance(vertex.position, after.position) / 2
+                    >= distance(vertex.position, after.position) - distance(exit.position, after.position) then
+                local race = racing(before, vertex, after, clearance, clearance, original, racing_work,
+                  post_arc.radius, target_radius, true)
+                if race then
+                  race.last_corner = post_idx + 1
+                  corners[post_idx] = race
+                end
+              end
+            end
+            post_idx = post_idx + 2
+          else
+            post_idx = post_idx + 1
+          end
+        else
+          post_idx = post_idx + 1
+        end
+      else
+        post_idx = post_idx + 1
+      end
+    end
     for index = 2, #points - 1 do
       if not covered[index] then
         local error = math.max(points[index].incoming_error or 0, points[index + 1].incoming_error or 0)
         local before, vertex, after = points[index - 1], points[index], points[index + 1]
-        -- The error-reserved fillet is always safe. A larger fillet may instead
-        -- be proved directly against the original path, keeping useful radius
-        -- where a discarded staircase is already close to the rounded curve.
         local corner = fillet(before, vertex, after, clearance - error)
         if error > 0 and construct(work, 4) then
           local candidate = fillet(before, vertex, after, clearance)
@@ -1090,12 +1449,17 @@ function Trajectory.build(path, clearance, work_limit, score)
             corner = candidate
           end
         end
-        corners[index] = racing(before, vertex, after, clearance - error, clearance, original, racing_work,
-          corner and corner.radius or 0) or corner
+        local race = racing(before, vertex, after, clearance - error, clearance, original, racing_work,
+          corner and corner.radius or 0, target_radius)
+        if error > 0 then
+          local full_race = racing(before, vertex, after, clearance, clearance, original, racing_work,
+            math.max(corner and corner.radius or 0, race and race.radius or 0), target_radius, true)
+          if full_race then race = full_race end
+        end
+        corners[index] = race or corner
       end
     end
-    local bridge_work = budget(BRIDGE_WORK, shared)
-    bridge_corners(points, corners, covered, clearance, original, bridge_work)
+    bridge_corners(points, corners, covered, clearance, original, bridge_work, target_radius)
     plan.merge_work = work.used
     plan.racing_work = racing_work.used
     plan.bridge_work = bridge_work.used
@@ -1118,8 +1482,6 @@ function Trajectory.build(path, clearance, work_limit, score)
     end
   end
   if clearance and clearance > 0 then
-    -- Bank a certified route before optional refitting. Scoring is linear,
-    -- uses the caller's vehicle model, and is charged to the shared budget.
     local bank, bank_cost
     local scoring_work = (#plan.segments + 2) * 12 + 4
     if score and #plan.segments <= 128 and spend(shared, scoring_work) then
@@ -1128,12 +1490,10 @@ function Trajectory.build(path, clearance, work_limit, score)
     end
     local function retain_best()
       if bank and plan.segments ~= bank then
-        local cost = #plan.segments <= #bank+2 and score(plan.segments) or math.huge
+        local cost = #plan.segments <= #bank + 2 and score(plan.segments) or math.huge
         if cost <= bank_cost then
           bank, bank_cost = plan.segments, cost
         else
-          -- Arrays share unchanged pieces; only arc-length offsets mutate.
-          -- Reaccumulate when reverting instead of copying every piece.
           plan.segments, plan.total_length, plan.refit_rejected = {}, 0, true
           for _, piece in ipairs(bank) do append(plan, piece, piece_length(piece)) end
         end
@@ -1147,8 +1507,6 @@ function Trajectory.build(path, clearance, work_limit, score)
     retain_best()
     plan.polish_work, plan.terminal_work = polish.used, terminal.used
   end
-  -- Source distances are monotone; find each containing piece once instead
-  -- of performing two binary searches per raw waypoint.
   local segment_index, count = 1, #plan.segments
   for index, source in ipairs(distances) do
     while segment_index < count and plan.segments[segment_index].path_end < source do segment_index = segment_index + 1 end
@@ -1166,18 +1524,36 @@ function Trajectory.build(path, clearance, work_limit, score)
   return plan
 end
 
-local function sample_segment(segment, s)
+local function sample_segment_scalar(segment, s)
   local t = fraction(s, segment.start_s, segment.end_s)
+  local ux, uy = segment.tangent.x, segment.tangent.y
   if segment.kind == "line" then
-    return {x = segment.a.x + (segment.b.x - segment.a.x) * t,
-      y = segment.a.y + (segment.b.y - segment.a.y) * t}, copy(segment.tangent), 0
+    return segment.a.x + (segment.b.x - segment.a.x) * t,
+      segment.a.y + (segment.b.y - segment.a.y) * t, ux, uy, 0
   end
   local angle = math.abs(segment.sweep) * t
   local sign = segment.sweep > 0 and 1 or -1
   local cosine, sine = math.cos(angle), math.sin(angle)
-  local ux, uy = segment.tangent.x, segment.tangent.y
-  return arc_position(segment, t), {x = ux * cosine - uy * sine * sign,
-    y = uy * cosine + ux * sine * sign}, sign / segment.radius
+  local px, py = arc_coordinates(segment, t)
+  return px, py, ux * cosine - uy * sine * sign,
+    uy * cosine + ux * sine * sign, sign / segment.radius
+end
+
+local function sample_segment(segment, s)
+  local px, py, tx, ty, curvature = sample_segment_scalar(segment, s)
+  return {x = px, y = py}, {x = tx, y = ty}, curvature
+end
+
+-- Zero-allocation scalar sampling: px, py, tx, ty, curvature, segment_index.
+function Trajectory.sample_scalar(plan, s)
+  if #plan.segments == 0 then
+    if not plan.point then return nil end
+    return plan.point.x, plan.point.y, 0, 0, 0, 0
+  end
+  s = clamp(s, 0, plan.total_length)
+  local index = segment_at(plan, s)
+  local px, py, tx, ty, curvature = sample_segment_scalar(plan.segments[index], s)
+  return px, py, tx, ty, curvature, index
 end
 
 -- Position, unit tangent, signed curvature and segment index at arc length s.
@@ -1189,8 +1565,7 @@ function Trajectory.sample(plan, s)
   return position, tangent, curvature, index
 end
 
--- Position only on an already known piece, for diagnostics. Keep the same
--- stable local arc coordinates as steering without a search or tangent copy.
+-- Position only on an already known piece, for diagnostics.
 function Trajectory.segment_position(segment, t)
   return piece_point(segment, clamp(t, 0, 1))
 end
@@ -1211,8 +1586,6 @@ local function project_segment(segment, position, minimum_s)
     local sweep = math.abs(segment.sweep)
     if angle >= minimum * sweep and angle <= sweep then
       t = angle / sweep
-      -- Rationalize |hypot(along, radius-across)-radius|. Subtracting
-      -- two huge radii loses small tracking offsets on shallow arcs.
       local along_ratio, across_ratio = along / segment.radius, across / segment.radius
       radial = math.abs((along_ratio * along + (across_ratio - 2) * across)
         / (math.sqrt(along_ratio * along_ratio + (1 - across_ratio) ^ 2) + 1))
@@ -1230,10 +1603,7 @@ local function project_segment(segment, position, minimum_s)
   return s, math.sqrt((position.x - x) ^ 2 + (position.y - y) ^ 2)
 end
 
--- Local projection, never an all-path scan. The caller supplies its current
--- original waypoint index and can forbid backwards progress with minimum_s.
--- A saved reference_s overrides the raw-waypoint anchor, which may already
--- have advanced ahead of the vehicle. At most five local pieces are inspected.
+-- Local projection, never an all-path scan.
 function Trajectory.project(plan, position, path_index, minimum_s, reference_s)
   if #plan.segments == 0 then return 0, plan.point and distance(position, plan.point) or math.huge, 0 end
   local waypoint = clamp(path_index or 1, 1, #plan.path_distances)
@@ -1253,6 +1623,21 @@ function Trajectory.project(plan, position, path_index, minimum_s, reference_s)
     end
   end
   return best_s, best_distance, best_index
+end
+
+-- Zero-allocation 7-scalar local projection frame:
+-- s, offset, signed_offset, tx, ty, curvature, segment_index
+function Trajectory.project_frame(plan, position, path_index, minimum_s, reference_s)
+  if #plan.segments == 0 then
+    return 0, plan.point and distance(position, plan.point) or math.huge, 0, 0, 0, 0, 0
+  end
+  local s, offset, index = Trajectory.project(plan, position, path_index, minimum_s, reference_s)
+  if not index or index == 0 then
+    return 0, offset, 0, 0, 0, 0, 0
+  end
+  local px, py, tx, ty, curvature = sample_segment_scalar(plan.segments[index], s)
+  local signed_offset = tx * (position.y - py) - ty * (position.x - px)
+  return s, offset, signed_offset, tx, ty, curvature, index
 end
 
 return Trajectory

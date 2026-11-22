@@ -7,6 +7,9 @@ local Util = require("scripts/util")
 
 local Navigation = {}
 
+local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+local TAU = 2 * math.pi
+
 -- 8-way direction selection (returns defines.direction). Each axis is
 -- corrected while its error exceeds the dead zone, whichever error is larger:
 -- moving along only the larger axis can cross the target's line every tick
@@ -31,20 +34,68 @@ end
 ---@param vehicle LuaEntity
 ---@param target_pos MapPosition
 ---@param speed_limit? number brake above this speed, forwards or in reverse, and coast just below it
+---@param precise_steering? boolean
+---@param coast_speed? number lower edge of the coasting band (defaults to 0.95 * speed_limit)
+---@param tracking? table optional zero-alloc trajectory tracking frame for Stanley/feedforward steering
 ---@return RidingState
-function Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, precise_steering)
+function Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, precise_steering, coast_speed, tracking)
+  local speed = vehicle.speed or 0
+  local coast = coast_speed ~= nil and coast_speed or (speed_limit and speed_limit * 0.95)
+
+  -- Curvature-feedforward Stanley PWM tracking for forward travel along a
+  -- smooth trajectory. Falls back to target steering when reversing, stationary,
+  -- facing > 90 degrees off tangent, or when no smooth reference is available.
+  if tracking and tracking.smooth and tracking.omega_rad and tracking.omega_rad > 0 and speed > 0.02 then
+    local tx, ty = tracking.tx, tracking.ty
+    if tx and ty and (tx * tx + ty * ty) > 0.5 then
+      local heading_rad = vehicle.orientation * TAU
+      local hx, hy = math.sin(heading_rad), -math.cos(heading_rad)
+      local dot = hx * tx + hy * ty
+      if dot > 0 then
+        local cross = hx * ty - hy * tx
+        local e_theta = atan2(cross, dot)
+        local omega = tracking.omega_rad
+        local lookahead_d = math.max(1.5, speed * 5.0, 0.45 * speed / math.max(omega, 0.005))
+        local kappa_ff = tracking.curvature_ff or 0
+        local delta = e_theta + atan2(-(tracking.signed_offset or 0), lookahead_d) + kappa_ff * speed
+        local half_step = math.max(0.002, 0.5 * omega)
+
+        ---@type defines.riding.direction
+        local direction = defines.riding.direction.straight
+        if delta > half_step then
+          direction = defines.riding.direction.right
+        elseif delta < -half_step then
+          direction = defines.riding.direction.left
+        end
+
+        ---@type defines.riding.acceleration
+        local acceleration
+        if speed_limit and speed > speed_limit then
+          acceleration = defines.riding.acceleration.braking
+        elseif speed_limit and speed > coast then
+          acceleration = defines.riding.acceleration.nothing
+        else
+          acceleration = defines.riding.acceleration.accelerating
+        end
+        return {direction = direction, acceleration = acceleration}
+      end
+    end
+  end
+
   -- Factorio orientation: 0 is North, clockwise. Math functions: 0 is East, counter-clockwise.
   -- We need to adjust the angle. A 90-degree (pi/2) clockwise rotation is needed.
   -- Or, equivalently, subtract pi/2 from the standard angle.
-  local radians = vehicle.orientation * 2 * math.pi - (math.pi / 2)
-  local v1 = {x = target_pos.x - vehicle.position.x, y = target_pos.y - vehicle.position.y}
+  local radians = vehicle.orientation * TAU - (math.pi * 0.5)
+  local vx = target_pos.x - vehicle.position.x
+  local vy = target_pos.y - vehicle.position.y
+  local cos_r, sin_r = math.cos(radians), math.sin(radians)
 
-  local forward = v1.x * math.cos(radians) + v1.y * math.sin(radians)
-  local right = -v1.x * math.sin(radians) + v1.y * math.cos(radians)
+  local forward = vx * cos_r + vy * sin_r
+  local right = -vx * sin_r + vy * cos_r
 
   local steer_threshold = 0.2
   if precise_steering then
-    steer_threshold = math.max(0.01, math.sqrt(v1.x * v1.x + v1.y * v1.y) * 0.005)
+    steer_threshold = math.max(0.01, math.sqrt(vx * vx + vy * vy) * 0.005)
   end
   local accel_threshold = 0.2
 
@@ -59,7 +110,6 @@ function Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, p
   -- Within the speed limit, a target beside the vehicle is turned towards by
   -- creeping forward: braking to a standstill would hold the vehicle there
   -- for good. Without a speed limit the old rule applies.
-  local speed = vehicle.speed or 0
   local gear
   if forward > accel_threshold or (speed_limit and forward >= -accel_threshold
       and direction ~= defines.riding.direction.straight) then
@@ -74,7 +124,7 @@ function Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, p
   -- behind it. Actual speed supplies the hysteresis across save/load too.
   if speed_limit and math.abs(speed) > 0.005 and direction ~= defines.riding.direction.straight then
     local alignment = forward * (speed > 0 and 1 or -1)
-    local distance = math.sqrt(v1.x * v1.x + v1.y * v1.y)
+    local distance = math.sqrt(vx * vx + vy * vy)
     if alignment >= -distance * 0.5 then gear = speed > 0 and "forward" or "reverse" end
   end
 
@@ -84,7 +134,7 @@ function Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, p
     local travel = gear == "forward" and speed or -speed
     if speed_limit and travel > speed_limit then
       acceleration = defines.riding.acceleration.braking
-    elseif speed_limit and travel > speed_limit * 0.95 then
+    elseif speed_limit and travel > coast then
       acceleration = defines.riding.acceleration.nothing
     else
       acceleration = gear == "forward" and defines.riding.acceleration.accelerating
@@ -372,8 +422,11 @@ end
 ---@param target_pos MapPosition
 ---@param speed_limit? number
 ---@param braking_overshoots? boolean one tick of braking would end below the limit
-function Navigation.set_vehicle_riding(vehicle, target_pos, speed_limit, braking_overshoots, precise_steering)
-  local riding = Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, precise_steering)
+---@param precise_steering? boolean
+---@param coast_speed? number
+---@param tracking? table
+function Navigation.set_vehicle_riding(vehicle, target_pos, speed_limit, braking_overshoots, precise_steering, coast_speed, tracking)
+  local riding = Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, precise_steering, coast_speed, tracking)
   -- Braking power grows as speed falls, and the brake pedal reverses once the
   -- vehicle stops, so the last braking step towards a crawl overshoots into
   -- reverse. Finish that step at the limit and coast.

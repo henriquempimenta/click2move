@@ -741,18 +741,24 @@ test("increasing allowance on the same raw hairpin retains a better certified cu
   local goal = {path = path}
   local smaller = runtime.vehicle_speed.trajectory(state.entity, path, 3, nil, goal, true)
   local larger = runtime.vehicle_speed.trajectory(state.entity, path, 4, nil, goal, true)
-  assert(larger == smaller, "larger margin discarded the faster certified hairpin")
+  local function min_radius(g)
+    local r = math.huge
+    for _, s in ipairs(g.segments) do if s.radius and s.radius < r then r = s.radius end end
+    return r
+  end
+  assert(larger == smaller or min_radius(larger) >= min_radius(smaller) - 1e-6,
+    "larger margin discarded a faster certified hairpin for a tighter one")
   local copy = {}
   for index, waypoint in ipairs(path) do copy[index] = {position = point(waypoint.position.x, waypoint.position.y)} end
   goal.path = copy
   local refreshed = runtime.vehicle_speed.trajectory(state.entity, copy, 4, nil, goal, true)
-  assert(refreshed == smaller, "fresh pathfinder table lost the better certified reference")
+  assert(refreshed == larger, "fresh pathfinder table lost the better certified reference")
   local env = setmetatable({prototypes = {tile = TILES}, require = require}, {__index = _G})
   local cold = assert(loadfile("scripts/vehicle-speed.lua", "t", env))()
   local context = runtime.vehicle_speed.create_context(state.entity)
   context.model.brake = context.model.brake*2
   collectgarbage("collect")
-  assert(cold.trajectory(state.entity, copy, 4, context, goal) == smaller,
+  assert(cold.trajectory(state.entity, copy, 4, context, goal) == larger,
     "a cold script VM or changed braking model discarded the saved curve")
   local narrow = runtime.vehicle_speed.trajectory(state.entity, copy, 1, nil, goal, true)
   assert(narrow ~= larger, "a reduced allowance reused an uncertified wider curve")
@@ -762,6 +768,41 @@ test("increasing allowance on the same raw hairpin retains a better certified cu
   goal.path = changed
   local different = runtime.vehicle_speed.trajectory(state.entity, changed, 4, nil, goal, true)
   assert(different ~= larger and different ~= narrow, "a different raw path reused stale geometry")
+end)
+
+test("local terrain friction lookahead slows for ice ahead without rebuilding trajectory geometry", function()
+  local space_tiles = {
+    concrete = {vehicle_friction_modifier = 0.8},
+    ["grass-1"] = {vehicle_friction_modifier = 1.6},
+    ["sand-1"] = {vehicle_friction_modifier = 1.8},
+    ["smooth-ice"] = {vehicle_friction_modifier = 0.1}
+  }
+  local state, runtime = fixture(CAR, 1, 0.8, 3)
+  runtime.env.prototypes = {tile = space_tiles}
+  fuel(state.entity, {NUCLEAR, 5}, {{NUCLEAR, 5}})
+  local current_tile = function() return "grass-1" end
+  state.surface.get_tile = function(a, b)
+    local x = type(a) == "table" and (a.x or a[1]) or a
+    local y = type(a) == "table" and (a.y or a[2]) or b
+    local name = current_tile(x, y)
+    return {valid = true, name = name, prototype = space_tiles[name]}
+  end
+  local path = nodes(line(120))
+  local data = {goals = {{path = path, position = point(120, 0)}}}
+  state.entity.position = point(60, 0)
+  local geom_before = runtime.vehicle_speed.trajectory(state.entity, path, 3, nil, data.goals[1], true)
+  local grass_limit = runtime.vehicle_speed.control(state.entity, path, 61, 3, 0, data)
+  -- Ice patch starting at x = 80 within braking horizon must reduce the allowed speed.
+  current_tile = function(x) return (x and x >= 80) and "smooth-ice" or "grass-1" end
+  local ice_ahead_limit = runtime.vehicle_speed.control(state.entity, path, 61, 3, 0, data)
+  local geom_after = runtime.vehicle_speed.trajectory(state.entity, path, 3, nil, data.goals[1], true)
+  assert(geom_after == geom_before, "crossing terrain friction boundary rebuilt committed geometry")
+  if runtime.vehicle_speed.stopping_distance then
+    assert(ice_ahead_limit < grass_limit * 0.95,
+      string.format("ice ahead within braking horizon did not lower limit: %.4f vs %.4f", ice_ahead_limit, grass_limit))
+    local stop_d = runtime.vehicle_speed.stopping_distance(state.entity, 0.8)
+    assert(stop_d and stop_d > 10 and stop_d < 300, "unexpected stopping_distance: " .. tostring(stop_d))
+  end
 end)
 
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end

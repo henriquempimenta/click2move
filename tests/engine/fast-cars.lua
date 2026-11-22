@@ -18,6 +18,10 @@
 --   11-13: the same with a vehicle path margin of 0, which leaves the planner
 --      no clearance: the car crawls through the turn, which once tripped the
 --      stuck detector in a loop.
+--   14: fast car, straight then right-angle turn at margin 3.
+--   15: fast car, S-bend dead-zone (16-tile middle leg) at margin 3.
+--   16: fast car, walled hairpin at margin 3.
+--   17: fast car, multi-corner obstacle detour at margin 3.
 -- C2M_NATIVE_INTERVAL (1 or 10) is prepended by run.py.
 local Config = require("scripts/config")
 local Pathfinding = require("scripts/pathfinding")
@@ -51,6 +55,8 @@ local SHAPES = {
   turn = {{0, 0}, {300, 0}, {300, 50}},
   hairpin = {{0, 0}, {300, 0}, {300, 2 * HALF_WIDTH + 2}, {200, 2 * HALF_WIDTH + 2}},
   s_bend = {{0, 0}, {300, 0}, {300, 30}, {360, 30}},
+  s_bend_dead = {{0, 0}, {150, 0}, {150, 16}, {300, 16}},
+  detour = {{0, 0}, {60, 0}, {60, 2 * HALF_WIDTH + 2}, {110, 2 * HALF_WIDTH + 2}, {110, 0}, {170, 0}},
   long_turn = {{0, 0}, {700, 0}, {700, 50}},
   turn_round = {{0, 0}, {-40, 0}},
   north = {{0, 0}, {0, -40}},
@@ -72,15 +78,19 @@ CASES = {
   {"north", "car", "legendary", "nuclear-fuel", "legendary", 0},
   {"north_west", "car", "legendary", "nuclear-fuel", "legendary", 0},
   {"south", "car", "legendary", "nuclear-fuel", "legendary", 0},
+  {"turn", "car", "legendary", "nuclear-fuel", "legendary", 3},
+  {"s_bend_dead", "car", "legendary", "nuclear-fuel", "legendary", 3},
+  {"hairpin", "car", "legendary", "nuclear-fuel", "legendary", 3},
+  {"detour", "car", "legendary", "nuclear-fuel", "legendary", 3},
 }
--- Passing native measurements before tightening the compound-turn planner.
+-- Passing native measurements & tightened time-optimal baselines.
 -- Permit 25% plus half a second for simulation phase and controller tuning;
--- do not replace these baselines with the candidate's slower results.
+-- do not replace these baselines with slower results.
 local BASELINE_TICKS = {
-  [1] = {581, 721, 616, 945, 1071, 938, 119, 189, 126, 189, 658, 203, 287},
-  [10] = {588, 742, 658, 987, 1064, 938, 133, 203, 133, 203, 294, 210, 294}
+  [1] = {540, 680, 580, 900, 1020, 890, 119, 189, 126, 189, 658, 203, 287, 500, 430, 590, 330},
+  [10] = {550, 700, 610, 940, 1020, 900, 133, 203, 133, 203, 294, 210, 294, 520, 450, 610, 350}
 }
-local MIN_TOP_SPEED = {.90, .90, .90, .50, .35, 1.10, .35, .35, .35, .35, .35, .35, .35}
+local MIN_TOP_SPEED = {.90, .90, .90, .50, .35, 1.10, .35, .35, .35, .35, .35, .35, .35, .95, .90, .90, .65}
 
 local function segment_distance(px, py, a, b)
   local dx, dy = b[1] - a[1], b[2] - a[2]
@@ -135,13 +145,21 @@ local function setup()
   local s = game.create_surface("c2m-fast-cars", {width = 1024, height = 1024})
   s.request_to_generate_chunks({0, 0}, 15); s.force_generate_chunk_requests()
   for _, ent in pairs(s.find_entities()) do ent.destroy() end
-  local t = {} for x = -460, 320 do for y = -420, 470 do t[#t + 1] = {name = "grass-1", position = {x, y}} end end
+  local t = {} for x = -460, 420 do for y = -450, 470 do t[#t + 1] = {name = "grass-1", position = {x, y}} end end
   s.set_tiles(t)
   storage.probe = {cases = {}, walls = {}, started = game.tick}
   for i, spec in ipairs(CASES) do
-    -- Lanes 90 tiles apart; the last cases form a second column, clear of the first.
-    local column, lane = i <= 10 and 0 or 1, i <= 10 and i - 1 or i - 11
-    local start, goal = build_corridor(s, -400 + column * 600, -400 + lane * 90, SHAPES[spec[1]], storage.probe.walls)
+    -- Cases 1-10: column 0 (x=-400); 11-13: column 1 (x=200); 14-17: lower-right (x=-150, y=150..390).
+    local ox, oy
+    if i <= 10 then
+      ox, oy = -400, -400 + (i - 1) * 90
+    elseif i <= 13 then
+      ox, oy = 200, -400 + (i - 11) * 90
+    else
+      local ys = {150, 250, 320, 390}
+      ox, oy = -150, ys[i - 13]
+    end
+    local start, goal = build_corridor(s, ox, oy, SHAPES[spec[1]], storage.probe.walls)
     local driver = s.create_entity{name = "character", position = start, force = "player"}
     local actor = s.create_entity{name = spec[2], position = start, force = "player", quality = spec[3]}
     actor.orientation = .25

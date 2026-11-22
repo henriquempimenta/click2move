@@ -304,14 +304,57 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   local target_pos = waypoint.position
   if data.current_waypoint == #goal.path then
     target_pos = goal.position
-    -- Initial approaches brake conservatively. After stopping outside the
-    -- destination radius, approach farther inside before braking again so
-    -- quantized drift cannot trap the vehicle in repeated stops at the edge.
-    local braking_distance = config.vehicle_proximity_threshold * 0.5 + speed * VEHICLE_BRAKING_LOOKAHEAD
-    if not data.vehicle_reapproach then
-      braking_distance = math.max(config.vehicle_proximity_threshold, braking_distance)
+    local dx = goal.position.x - vehicle.position.x
+    local dy = goal.position.y - vehicle.position.y
+    local dist_sq = dx * dx + dy * dy
+    local d_stop = speed_limit and VehicleSpeed.stopping_distance(vehicle, speed, speed_context) or nil
+    local should_latch = false
+    if d_stop then
+      -- Unified physics-based arrival braking for modeled cars & tanks: latch
+      -- full straight-line braking only when physical stopping distance lands
+      -- cleanly inside `vehicle_proximity_threshold`, avoiding premature stops
+      -- and unnecessary `vehicle_reapproach` cycles.
+      local prox = config.vehicle_proximity_threshold
+      if not data.vehicle_reapproach and dist_sq <= prox * prox then
+        local dist = math.sqrt(dist_sq)
+        if d_stop <= prox - dist or speed <= 0.02 then
+          should_latch = true
+        else
+          local radians = vehicle.orientation * 2 * math.pi
+          local sign = (vehicle.speed or 0) >= 0 and 1 or -1
+          local dir_x, dir_y = math.sin(radians) * sign, -math.cos(radians) * sign
+          if dx * dir_x + dy * dir_y >= 0 then
+            should_latch = true
+          end
+        end
+      else
+        local margin = data.vehicle_reapproach and (prox * 0.35) or (prox * 0.5)
+        local latch_dist = d_stop * 0.85 + margin
+        if dist_sq <= latch_dist * latch_dist then
+          if dist_sq <= margin * margin or speed <= 0.02 then
+            should_latch = true
+          else
+            local radians = vehicle.orientation * 2 * math.pi
+            local sign = (vehicle.speed or 0) >= 0 and 1 or -1
+            local dir_x, dir_y = math.sin(radians) * sign, -math.cos(radians) * sign
+            local dist = math.sqrt(dist_sq)
+            if dx * dir_x + dy * dir_y >= dist * 0.85 then
+              should_latch = true
+            end
+          end
+        end
+      end
+    else
+      -- Unmodeled vehicles (e.g. Hovercrafts): keep the conservative lookahead.
+      -- After stopping outside the destination radius, approach farther inside
+      -- before braking again so quantized drift cannot trap the vehicle at the edge.
+      local braking_distance = config.vehicle_proximity_threshold * 0.5 + speed * VEHICLE_BRAKING_LOOKAHEAD
+      if not data.vehicle_reapproach then
+        braking_distance = math.max(config.vehicle_proximity_threshold, braking_distance)
+      end
+      should_latch = dist_sq <= braking_distance ^ 2
     end
-    if Util.distance_sq(vehicle.position, goal.position) <= braking_distance ^ 2 then
+    if should_latch then
       Navigation.reset_waypoint_motion(data)
       data.vehicle_arrival = {
         position = {x = vehicle.position.x, y = vehicle.position.y},
@@ -357,12 +400,16 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
 
   -- Move to current/next waypoint, slow enough for the corners and the destination ahead.
   observe_acceleration(data, vehicle)
-  if curve_target and data.current_waypoint < #goal.path then target_pos = curve_target end
+  local use_curve = curve_target ~= nil and (data.current_waypoint < #goal.path
+    or (speed_context.remaining_s and speed_context.remaining_s > 2.0
+      and Util.distance_sq(goal.path[#goal.path].position, goal.position) <= 0.25))
+  if use_curve then target_pos = curve_target end
   -- Only a single tick's braking may be cut short at the limit: real brakes
   -- could have done that much. A longer overshoot is handled by controlling
   -- every tick instead.
   Navigation.set_vehicle_riding(vehicle, target_pos, speed_limit,
-    VehicleSpeed.braking_overshoots(vehicle, speed_limit, 1, speed_context), curve_target ~= nil)
+    VehicleSpeed.braking_overshoots(vehicle, speed_limit, 1, speed_context),
+    curve_target ~= nil, speed_context.coast_speed, use_curve and speed_context or nil)
   local riding = vehicle.riding_state
   local accelerating = riding.acceleration == defines.riding.acceleration.accelerating
     or riding.acceleration == defines.riding.acceleration.reversing
@@ -370,11 +417,13 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   speed_sample.tick, speed_sample.speed, speed_sample.accelerating = game.tick, speed, accelerating
   data.vehicle_speed_sample = speed_sample
   -- Control every tick while one update could carry the vehicle past the
-  -- heading it needs, or past its speed limit while accelerating or braking.
+  -- heading it needs, or past its speed limit while accelerating, coasting at
+  -- a binding limit, or braking.
   local overshooting = on_curve or (riding.direction ~= defines.riding.direction.straight
       and VehicleSpeed.steering_overshoots(vehicle, target_pos, config.update_interval, speed_context))
     or (accelerating and speed_limit ~= nil and speed_limit - speed
       < (data.vehicle_acceleration or DEFAULT_VEHICLE_ACCELERATION) * (config.update_interval + 1))
+    or (riding.acceleration == defines.riding.acceleration.nothing and speed_limit ~= nil)
     or (riding.acceleration == defines.riding.acceleration.braking
       and VehicleSpeed.braking_overshoots(vehicle, speed_limit, config.update_interval + 1, speed_context))
   if update_corner_approach(data, vehicle, goal.path, speed * config.update_interval, overshooting) then

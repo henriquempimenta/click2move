@@ -27,6 +27,8 @@ end
 local SITES = 64
 local MIN_REACHABLE = 8
 local ROUTE_TICKS = 2400
+local MAX_ROUTE_TICKS = 1800
+local MAX_MEAN_TICKS = 450
 
 local native_game
 local function bind()
@@ -94,20 +96,28 @@ local function setup()
 end
 
 local function report(probe)
-  local failures, reachable = 0, 0
+  local failures, reachable, total_ticks, max_ticks = 0, 0, 0, 0
   for _, case in ipairs(probe.cases) do
     local unreachable = case.no_path and case.top == 0
-    local ok = unreachable or (case.result == "C" and case.hits == 0 and case.bumps == 0 and case.recoveries == 0)
-    if not unreachable then reachable = reachable + 1 end
+    local ok = unreachable or (case.result == "C" and case.hits == 0 and case.bumps == 0 and case.recoveries == 0
+      and case.ticks <= MAX_ROUTE_TICKS)
+    if not unreachable then
+      reachable = reachable + 1
+      total_ticks = total_ticks + case.ticks
+      if case.ticks > max_ticks then max_ticks = case.ticks end
+    end
     if not ok then failures = failures + 1 end
     print(string.format("C2M_VULCANUS %s %s result=%s ticks=%d hits=%d bumps=%d recoveries=%d top=%.2f away=%.1f from=(%.1f,%.1f) to=(%.1f,%.1f) first_hit=%s first_bump=%s first_recovery=%s",
       unreachable and "UNREACHABLE" or ok and "OK" or "FAIL", case.name, tostring(case.result), case.ticks, case.hits,
       case.bumps, case.recoveries, case.top, case.away, case.start.x, case.start.y, case.goal.x, case.goal.y,
       tostring(case.first_hit), tostring(case.first_bump), tostring(case.first_recovery)))
   end
-  if reachable < MIN_REACHABLE then failures = failures + 1 end
-  print(string.format("C2M_NATIVE_VULCANUS_DONE %d interval=%d reachable=%d failures=%d", #probe.cases,
-    C2M_NATIVE_INTERVAL, reachable, failures))
+  local mean_ticks = reachable > 0 and (total_ticks / reachable) or 0
+  if reachable < MIN_REACHABLE or mean_ticks > MAX_MEAN_TICKS then failures = failures + 1 end
+  print(string.format("C2M_VULCANUS_TIMING interval=%d reachable=%d mean_ticks=%.1f max_ticks=%d max_allowed_mean=%d",
+    C2M_NATIVE_INTERVAL, reachable, mean_ticks, max_ticks, MAX_MEAN_TICKS))
+  print(string.format("C2M_NATIVE_VULCANUS_DONE %d interval=%d reachable=%d failures=%d",
+    #probe.cases, C2M_NATIVE_INTERVAL, reachable, failures))
 end
 
 script.on_nth_tick(3, function(e)

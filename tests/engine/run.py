@@ -309,12 +309,12 @@ def run_fast_cars(factorio, data, workspace):
         save = root / "fixture.zip"
         run(common + ["--create", str(save), "--map-gen-seed", "1"], root / "create.log")
         output = run(common + ["--benchmark", str(save), "--benchmark-ticks", "5100", "--benchmark-runs", "1"], root / "run.log")
-        marker = f"C2M_NATIVE_FAST_CARS_OK 13 interval={interval}"
+        marker = f"C2M_NATIVE_FAST_CARS_OK 17 interval={interval}"
         if marker not in output:
             raise RuntimeError(f"Missing native fast-car assertions; see {root / 'run.log'}")
         report = output.split(marker + " ticks:top_speed=")[1].split()[0]
-        print(f"PASS interval {interval}: 13 native high-speed corridor cases (arrival ticks:top speed {report})", flush=True)
-    print("PASS 26 native high-speed corridor scenarios across intervals 1 and 10", flush=True)
+        print(f"PASS interval {interval}: 17 native high-speed corridor cases (arrival ticks:top speed {report})", flush=True)
+    print("PASS 34 native high-speed corridor scenarios across intervals 1 and 10", flush=True)
 
 
 def run_debug_preview(factorio, data, workspace):
