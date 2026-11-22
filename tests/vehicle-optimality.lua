@@ -382,6 +382,22 @@ test("obstacle detour (detour-10) stays safe and cuts corner-to-corner at high m
   end
 end)
 
+test("detour bridges require at least 5% predicted savings over the two S-bends", function()
+  local points = {point(0, 0), point(120, 0), point(120, 5), point(160, 5), point(160, 0), point(280, 0)}
+  local margin = 4
+  local plan = build_via_speed(points, CAR, FUELS.nuclear_leg, margin)
+  -- The wider bridge pulled inward to y=3.52 and took 375 ticks in simulation.
+  -- The separate shifts meet on the centreline of the plateau.
+  assert(measure_max_y(plan) >= 4.99, "radius gain alone selected the detour bridge")
+  local r = simulate({name = "shallow-detour-m4", points = points, margin = margin})
+  assert_safe_sim(r, r.name)
+  assert(r.ticks <= 374, string.format("%s took %d ticks", r.name, r.ticks))
+
+  local deeper = {point(0, 0), point(120, 0), point(120, 10), point(138, 10), point(138, 0), point(258, 0)}
+  local bridged = build_via_speed(deeper, CAR, FUELS.nuclear_leg, 5)
+  assert(measure_max_y(bridged) < 8, "a bridge with a 5.8% time gain was rejected")
+end)
+
 test("native hairpin trace stays safe and monotonic across margins 2, 3, 4, 5", function()
   local hairpin = load_native_hairpin()
   local prev_r = 0
@@ -670,6 +686,53 @@ test("reload and join rebuild the same >128-piece curve after tile, fuel and fri
   cold.vehicle_speed.control(cold_state.entity, cold_goal.path, 1, 3, 0, cold_data)
   same_geometry(cold.vehicle_speed.trajectory(cold_state.entity, cold_goal.path, 3, nil, cold_goal),
     fresh.vehicle_speed.trajectory(fresh_state.entity, fresh_goal.path, 3, nil, fresh_goal), "pre-commit cache")
+end)
+
+test("changing sampled tiles before committing a curve gives warm and cold VMs the same route", function()
+  local state, warm, data, boot = speed_fixture({
+    points = {point(0, 0), point(120, 0), point(120, 60)}, margin = 5, tiles = TILES_SPACE_AGE
+  })
+  local goal, speed = data.goals[1], warm.vehicle_speed
+  local grass = speed.trajectory(state.entity, goal.path, 5, nil, goal)
+  assert(not goal.vehicle_reference, "the overlay must leave the route uncommitted")
+  state.tile_fn = function() return "smooth-ice" end
+  local cold = boot()
+  local ice = cold.vehicle_speed.trajectory(state.entity, goal.path, 5, nil, goal)
+  assert(#grass.segments ~= #ice.segments, "the tile change must alter geometry")
+  speed.control(state.entity, goal.path, 1, 5, 0, data)
+  same_geometry(goal.vehicle_reference.geometry, ice, "committing a curve after a tile change")
+
+  local tile_reads = 0
+  local get_tile = state.surface.get_tile
+  state.surface.get_tile = function(x, y)
+    tile_reads = tile_reads + 1
+    return get_tile(x, y)
+  end
+  speed.control(state.entity, goal.path, 1, 5, 0, data)
+  assert(tile_reads == 0, "committed geometry must skip route resampling")
+end)
+
+test("live friction changes refresh local braking even when global friction is zero", function()
+  local tiles = {["grass-1"] = TILES_VANILLA["grass-1"], ice = {vehicle_friction_modifier = 0}}
+  local state, warm, data, boot = speed_fixture({
+    points = {point(0, 0), point(100, 0)}, speed = 1, friction_modifier = 1, tiles = tiles
+  })
+  local entity, goal = state.entity, data.goals[1]
+  local function braking_prediction(runtime)
+    local speed = runtime.vehicle_speed
+    local context = speed.create_context(entity)
+    local limit = speed.control(entity, goal.path, 1, 3, 0, data, context)
+    return limit, speed.stopping_distance(entity, entity.speed, context)
+  end
+  local _, before = braking_prediction(warm)
+  local reference = assert(goal.vehicle_reference)
+  entity.friction_modifier = 0
+  local cold_limit, cold_stop = braking_prediction(boot())
+  local warm_limit, warm_stop = braking_prediction(warm)
+  assert(goal.vehicle_reference == reference, "live friction must keep the committed reference")
+  assert(cold_stop > before, "removing local grip must lengthen the stop")
+  assert(warm_limit == cold_limit and warm_stop == cold_stop,
+    string.format("stale local grip: warm %.4f tiles vs cold %.4f", warm_stop, cold_stop))
 end)
 
 test("update interval 60 stays safe and is no slower than master", function()

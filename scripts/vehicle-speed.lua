@@ -518,8 +518,8 @@ local function sample_tile_modifier(surface, x, y, fallback)
   return modifier
 end
 
--- Route-stable vehicle model for trajectory geometry construction. Sampled once
--- from `path` so crossing tile boundaries mid-route never rebuilds geometry.
+-- Sample the path for geometry selection before committing the reference.
+-- Only the minimum sampled tile modifier affects the build.
 local function route_model_for(vehicle, path, model)
   local surface = vehicle.surface
   local constants = model.shape
@@ -769,13 +769,19 @@ local function profile(path, vehicle, clearance, context, owner)
   local cached = profiles[path]
   local same_shape = cached and cached.vehicle == vehicle.name and cached.clearance == clearance
     and cached.reference == reference and cached.owned == (owner ~= nil)
-  -- Fuel and exoskeleton power change braking and a tank's turning rate,
-  -- not the route.
   local model = model_for(vehicle, context)
   if not model then return nil end
   same_shape = same_shape and cached.model.shape == model.shape
-  if same_shape and cached.model.friction == model.friction and cached.model.rotation == model.rotation
-      and cached.model.brake == model.brake and cached.model.accel == model.accel then
+  local build_model, reusable
+  if same_shape then
+    -- A preview can populate the cache before control commits the reference.
+    -- Check the same sampled inputs a joining peer would use for a cold build.
+    if cached.build_model then build_model = route_model_for(vehicle, path, model) end
+    reusable = same_route_model(cached.build_model, build_model)
+  end
+  if reusable and cached.model.friction == model.friction and cached.model.friction_base == model.friction_base
+      and cached.model.rotation == model.rotation and cached.model.brake == model.brake
+      and cached.model.accel == model.accel then
     return cached
   end
   local available, tracking, geometry, geometry_clearance, route_model, source
@@ -785,10 +791,6 @@ local function profile(path, vehicle, clearance, context, owner)
     and reference.vehicle == vehicle.name and reference.padding == model.shape.padding
     and reference.request_clearance == clearance and same_route(reference.path, path)
     and (reference.geometry ~= nil or reference.route_model ~= nil)
-  -- Before a commit, an owned route's curve depends on live fuel, friction
-  -- and tiles. Reuse it only while a cold build would use the same inputs.
-  local reusable = same_shape and (not owner or committed or cached.route_model == nil
-    or same_route_model(cached.route_model, route_model_for(vehicle, path, model)))
   if reusable then
     available, tracking, geometry = cached.available, cached.tracking_reserve, cached.geometry
     geometry_clearance, route_model, source = cached.geometry_clearance, cached.route_model, cached.source
@@ -804,7 +806,10 @@ local function profile(path, vehicle, clearance, context, owner)
     else
       -- Model-dependent selection needs a serializable owner. Unowned/large
       -- helper routes keep purely geometric construction, independent of caches.
-      if owner and #path <= 1024 then route_model = route_model_for(vehicle, path, model) end
+      if owner and #path <= 1024 then
+        build_model = build_model or route_model_for(vehicle, path, model)
+        route_model = build_model
+      end
       geometry = Trajectory.build(path, geometry_clearance, nil, route_model and build_options(route_model) or nil)
     end
     -- Changing a margin on this same raw path cannot invalidate a reference
@@ -814,8 +819,8 @@ local function profile(path, vehicle, clearance, context, owner)
         and reference.vehicle == vehicle.name and reference.padding == model.shape.padding
         and reference.clearance <= geometry_clearance and #geometry.segments <= 128
         and same_route(reference.path, path) then
-      local rank_model = route_model or route_model_for(vehicle, path, model)
-      if travel_time(rank_model, reference.geometry.segments) <= travel_time(rank_model, geometry.segments) then
+      build_model = build_model or route_model_for(vehicle, path, model)
+      if travel_time(build_model, reference.geometry.segments) <= travel_time(build_model, geometry.segments) then
         geometry, geometry_clearance = reference.geometry, reference.clearance
         route_model, source = reference.route_model, reference
       end
@@ -865,7 +870,7 @@ local function profile(path, vehicle, clearance, context, owner)
     end
   end
   cached = {vehicle = vehicle.name, clearance = clearance,
-    reference = reference, owned = owner ~= nil, route_model = route_model, source = source,
+    reference = reference, owned = owner ~= nil, route_model = route_model, build_model = build_model, source = source,
     geometry_clearance = geometry_clearance,
     model = model, limits = limits, cusps = cusps, reversals = reversals, available = available, tracking_reserve = tracking,
     geometry = geometry, smooth = available > 0,
@@ -896,6 +901,7 @@ local function commit_reference(owner, path, plan)
     plan.source, plan.route_model = reference, saved
   end
   plan.reference = owner.vehicle_reference
+  plan.build_model = nil
   plan.committed = true
 end
 

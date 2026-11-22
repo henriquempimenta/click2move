@@ -10,7 +10,7 @@
 local Trajectory = {}
 -- Saved arc-length anchors belong to a particular reference construction.
 -- Bump when that construction changes, so old anchors are projected afresh.
-Trajectory.REVISION = 6
+Trajectory.REVISION = 7
 
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 local TAU = 2 * math.pi
@@ -36,6 +36,7 @@ local BRIDGE_CORNERS = 4
 local BRIDGE_WORK = 16384
 -- Share of the bridge budget the 4-corner obstacle detour may spend.
 local DETOUR_WORK = 4096
+local DETOUR_TIME_RATIO = 0.95
 local POLISH_WORK = 8192
 local TERMINAL_WORK = 1024
 local TERMINAL_PIECES = 16
@@ -1020,7 +1021,49 @@ local function detour_bridge(points, corners, covered, first, clearance, origina
     first_corner = first, last_corner = last}
 end
 
-local function bridge_corners(points, corners, covered, clearance, original, work, target_radius)
+-- Connect the simplified points and their corners. Appending writes each
+-- piece's offsets, so the last assembly owns them.
+local function assemble(plan, points, corners, first, last)
+  plan.segments, plan.total_length = {}, 0
+  first, last = first or 1, last or #points
+  local start = points[first]
+  local position, cursor_source, source_index, cursor = start.position, start.source, start.index, first + 1
+  while cursor <= last do
+    local corner, p = cursor < last and corners[cursor], points[cursor]
+    append_line(plan, position, corner and corner.a or p.position,
+      cursor_source, corner and corner.path_start or p.source, source_index, p.index)
+    if corner then
+      if corner.pieces then
+        for _, piece in ipairs(corner.pieces) do append(plan, piece, piece_length(piece)) end
+      else
+        append(plan, corner, piece_length(corner))
+      end
+      cursor = (corner.last_corner or cursor) + 1
+      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
+    else
+      position, cursor_source, source_index, cursor = p.position, p.source, p.index, cursor + 1
+    end
+  end
+end
+
+local function detour_saves_time(detour, points, corners, shifts, work, score)
+  local first, last = detour.first_corner, detour.last_corner
+  local rival = {}
+  for index = first, last, 2 do
+    local shift = shifts[index]
+    rival[index] = shift or corners[index]
+    if not shift then rival[index + 1] = corners[index + 1] end
+  end
+  -- Include the approaches and all connecting straights between the same
+  -- endpoints, so both alternatives get the same acceleration and stop.
+  local bridged, separate = {}, {}
+  assemble(bridged, points, {[first] = detour}, first - 1, last + 1)
+  assemble(separate, points, rival, first - 1, last + 1)
+  local cost = (#bridged.segments + #separate.segments + 4) * 12
+  return spend(work, cost) and score(bridged.segments) <= DETOUR_TIME_RATIO * score(separate.segments)
+end
+
+local function bridge_corners(points, corners, covered, clearance, original, work, target_radius, score)
   local count = #points
   local levels, power = 0, 1
   while power < count do power, levels = power * 2, levels + 1 end
@@ -1049,16 +1092,16 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
     for inside = chosen.first_corner, chosen.last_corner do used[inside], corners[inside] = true, nil end
     corners[chosen.first_corner] = chosen
   end
-  -- Obstacle detours are only candidates: each must beat the two S-bend
-  -- shifts it would replace, so it can never lower a corner radius, and its
-  -- bounded budget leaves the S-bend, U-turn and general bridges their share.
+  -- Bound detour construction so other bridge candidates still get their share.
   local detours = {}
-  local detour_work = budget(DETOUR_WORK, work)
-  for first = 2, #points - 4 do
-    if not active(detour_work) then break end
-    if not member[first] and not member[first + 1] and not member[first + 2] and not member[first + 3]
-        and whole(first, first + 3) then
-      detours[#detours + 1] = detour_bridge(points, corners, covered, first, clearance, original, detour_work)
+  if score then
+    local detour_work = budget(DETOUR_WORK, work)
+    for first = 2, #points - 4 do
+      if not active(detour_work) then break end
+      if not member[first] and not member[first + 1] and not member[first + 2] and not member[first + 3]
+          and whole(first, first + 3) then
+        detours[#detours + 1] = detour_bridge(points, corners, covered, first, clearance, original, detour_work)
+      end
     end
   end
   local function turn_at(index)
@@ -1087,14 +1130,10 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
   for _, det in ipairs(detours) do
     local first = det.first_corner
     if whole(first, first + 3) then
-      -- The tightest corner left if the two S-bend shifts were used instead.
-      local rival = math.huge
       for _, pair in ipairs({first, first + 2}) do
         if shifts[pair] == nil then shifts[pair] = candidate(pair, pair + 1) end
-        rival = math.min(rival, shifts[pair] and shifts[pair].radius
-          or math.min(radius[pair] or math.huge, radius[pair + 1] or math.huge))
       end
-      if det.radius > math.max(det.current, rival) * RACING_GAIN then
+      if detour_saves_time(det, points, corners, shifts, work, score) then
         apply(det)
         shifts[first], shifts[first + 2] = false, false
       end
@@ -1354,29 +1393,6 @@ local function terminal_curve(plan, original, clearance, work)
   for _, segment in ipairs(replacement) do append(plan, segment, piece_length(segment)) end
 end
 
--- Lines between the simplified points, joined by each point's corner.
--- Appending writes each piece's offsets, so the last assembly owns them.
-local function assemble(plan, points, corners)
-  plan.segments, plan.total_length = {}, 0
-  local position, cursor_source, source_index, cursor = points[1].position, points[1].source, points[1].index, 2
-  while cursor <= #points do
-    local corner, p = corners[cursor], points[cursor]
-    append_line(plan, position, corner and corner.a or p.position,
-      cursor_source, corner and corner.path_start or p.source, source_index, p.index)
-    if corner and corner.pieces then
-      for _, piece in ipairs(corner.pieces) do append(plan, piece, piece_length(piece)) end
-      cursor = (corner.last_corner or cursor) + 1
-      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
-    elseif corner then
-      append(plan, corner, corner.radius * math.abs(corner.sweep))
-      cursor = (corner.last_corner or cursor) + 1
-      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
-    else
-      position, cursor_source, source_index, cursor = p.position, p.source, p.index, cursor + 1
-    end
-  end
-end
-
 local build_plan
 
 -- A wide 2-corner chamfer merge can cost more than it gains on a short jog.
@@ -1548,7 +1564,7 @@ build_plan = function(path, clearance, work_limit, opts)
       unbridged = {}
       for index, corner in pairs(corners) do unbridged[index] = corner end
     end
-    bridge_corners(points, corners, covered, clearance, original, bridge_work, target_radius)
+    bridge_corners(points, corners, covered, clearance, original, bridge_work, target_radius, score)
     if unbridged then
       local changed = false
       for index = 2, #points - 1 do
