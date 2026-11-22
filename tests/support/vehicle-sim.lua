@@ -529,7 +529,7 @@ local function simulate(spec)
     end
 
     step_vehicle(state.entity, proto, fuel_spec, tile_fn, tiles_tbl, defines, engine)
-    if spec.observe then spec.observe(tick, state.entity, active, state) end
+    if spec.observe then runtime = spec.observe(tick, state.entity, active, state) or runtime end
 
     local pos = state.entity.position
     local spd = math.abs(state.entity.speed)

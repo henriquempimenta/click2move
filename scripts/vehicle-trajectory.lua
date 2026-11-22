@@ -9,7 +9,7 @@
 -- circle can stop at the goal without preserving the final waypoint heading.
 local Trajectory = {}
 -- Saved arc-length anchors belong to a particular reference construction.
--- Bump when that construction changes, so old anchors are projected afresh.
+-- Bump when construction changes, so old anchors are remapped via the raw path.
 Trajectory.REVISION = 8
 
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
@@ -1754,19 +1754,56 @@ function Trajectory.project(plan, position, path_index, minimum_s, reference_s)
   return best_s, best_distance, best_index
 end
 
--- Zero-allocation 7-scalar local projection frame:
--- s, offset, signed_offset, tx, ty, curvature, segment_index
-function Trajectory.project_frame(plan, position, path_index, minimum_s, reference_s)
-  if #plan.segments == 0 then
-    return 0, plan.point and distance(position, plan.point) or math.huge, 0, 0, 0, 0, 0
-  end
-  local s, offset, index = Trajectory.project(plan, position, path_index, minimum_s, reference_s)
+local function projection_frame(plan, position, s, offset, index)
   if not index or index == 0 then
     return 0, offset, 0, 0, 0, 0, 0
   end
   local px, py, tx, ty, curvature = sample_segment_scalar(plan.segments[index], s)
   local signed_offset = tx * (position.y - py) - ty * (position.x - px)
   return s, offset, signed_offset, tx, ty, curvature, index
+end
+
+-- Zero-allocation 7-scalar local projection frame:
+-- s, offset, signed_offset, tx, ty, curvature, segment_index
+function Trajectory.project_frame(plan, position, path_index, minimum_s, reference_s)
+  return projection_frame(plan, position, Trajectory.project(plan, position, path_index, minimum_s, reference_s))
+end
+
+-- After a rebuild, the same patch of raw path can contain a different number
+-- of pieces. Search a distance window and compare the tangents of nearby hits.
+function Trajectory.resume_frame(plan, position, anchor, first_s, last_s, max_offset, hx, hy)
+  if first_s > last_s then return nil end
+  if #plan.segments == 0 then
+    local offset = plan.point and distance(position, plan.point)
+    if offset and offset <= max_offset then return 0, offset, 0, 0, 0, 0, 0 end
+    return nil
+  end
+  local best_s, best_offset, best_index
+  for index = segment_at(plan, first_s), segment_at(plan, last_s) do
+    local segment = plan.segments[index]
+    local s, offset = project_segment(segment, position, first_s)
+    if s > last_s then
+      -- The unconstrained hit is outside the window. On an arc either
+      -- endpoint of the clipped interval can be closest to the vehicle.
+      local low = math.max(first_s, segment.start_s)
+      local lx, ly = sample_segment_scalar(segment, low)
+      local rx, ry = sample_segment_scalar(segment, last_s)
+      local dl = (position.x - lx) ^ 2 + (position.y - ly) ^ 2
+      local dr = (position.x - rx) ^ 2 + (position.y - ry) ^ 2
+      if dl < dr then s, offset = low, math.sqrt(dl)
+      else s, offset = last_s, math.sqrt(dr) end
+    end
+    if offset <= max_offset then
+      local _, _, tx, ty = sample_segment_scalar(segment, s)
+      if not hx or hx * tx + hy * ty >= 0.5 then
+        if not best_offset or offset < best_offset - TIE_DISTANCE
+            or (offset <= best_offset + TIE_DISTANCE and math.abs(s - anchor) < math.abs(best_s - anchor)) then
+          best_s, best_offset, best_index = s, offset, index
+        end
+      end
+    end
+  end
+  if best_index then return projection_frame(plan, position, best_s, best_offset, best_index) end
 end
 
 return Trajectory

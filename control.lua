@@ -25,6 +25,7 @@ local function needs_continuous_updates(data)
   local goal = data.goals and data.goals[1]
   if data.preview then return data.preview_braking ~= nil end
   return entity and entity.valid and (data.stuck_state == "sliding" or data.stuck_state == "reversing"
+    or data.stuck_state == "repathing"
     or data.character_arrival or data.corner_approach or data.waypoint_scan_pending or entity.type == "spider-vehicle"
     or (entity.type == "car" and (data.vehicle_arrival ~= nil or (goal and not goal.path))))
 end

@@ -206,6 +206,22 @@ function Movement.handle_straight_line(player_index, data, player, request_paths
   return false, changed_gui  -- Continue
 end
 
+local function brake_and_repath(player_index, data, vehicle)
+  local tolerance = VehicleBraking.apply(vehicle)
+  if math.abs(vehicle.speed) > tolerance then
+    if data.stuck_state ~= "repathing" then
+      data.stuck_state = "repathing"
+      PlayerData.notify_changed()
+    end
+  else
+    -- The new corridor starts at the pose where braking actually stops us.
+    PlayerData.reset_movement_state(data, true)
+    Pathfinding.invalidate_goal(player_index)
+    Pathfinding.request_paths_for_player(player_index)
+  end
+  return false
+end
+
 -- Handle vehicle movement
 ---@param player_index integer | string
 ---@param data PlayerMoveData
@@ -236,6 +252,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   local config = Config.get(player_index)
   local goal = data.goals[1]
   if not goal then return true end
+  if data.stuck_state == "repathing" then return brake_and_repath(player_index, data, vehicle) end
 
   -- Arrival bypasses stuck recovery: braking and sideways drift are not a jam.
   if data.vehicle_arrival then
@@ -274,6 +291,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   local speed = math.abs(vehicle.speed or 0)
   local dynamic_threshold_sq = (config.vehicle_proximity_threshold + speed * 3.0) ^ 2
   local was_pending = data.waypoint_scan_pending
+  local previous_waypoint = data.current_waypoint
   -- A waypoint under the vehicle's own body is reached: a car cannot drive
   -- onto a point beside it any closer than its turning circle allows.
   local body = VehicleSpeed.body_radius(vehicle)
@@ -286,9 +304,10 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   -- the limit needs one tick of travel. Per-tick control ends only once the
   -- vehicle is also inside the limit for a whole update interval.
   local step_ticks = data.corner_approach and 1 or config.update_interval
-  local speed_limit, curve_target, on_curve, reached = VehicleSpeed.control(vehicle, goal.path,
+  local speed_limit, curve_target, on_curve, reached, repath = VehicleSpeed.control(vehicle, goal.path,
     data.current_waypoint, goal.path_clearance, speed * step_ticks, data, speed_context,
-    speed * config.update_interval)
+    speed * config.update_interval, previous_waypoint)
+  if repath then return brake_and_repath(player_index, data, vehicle) end
   if (config.debug_curve or config.debug_bezier or config.debug_margins) and goal.rendering
       and goal.rendering.curve_reference ~= goal.vehicle_reference then
     Rendering.render_goal(player_index, data, goal, 1)

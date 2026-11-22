@@ -382,6 +382,74 @@ test("obstacle detour (detour-10) stays safe and cuts corner-to-corner at high m
   end
 end)
 
+test("detour-10 revision upgrade at tick 92 preserves steering and corridor clearance", function()
+  local function replay(upgrade, migrate, warm)
+    local direction, projected_s
+    local result = simulate({points = make_detour10(), margin = 3, tiles = TILES_SPACE_AGE,
+      observe = function(tick, car, data, state)
+        if tick == 93 then
+          direction, projected_s = car.riding_state.direction, data.vehicle_trajectory.s
+        end
+        if tick ~= 92 then return end
+        local goal = data.goals[1]
+        if upgrade then
+          -- detour-10 has the same curve in revisions 7 and 8. Restore the
+          -- revision 7 save format, which only records curve arc length.
+          goal.vehicle_reference.revision = 7
+          data.vehicle_trajectory.revision, data.vehicle_trajectory.source = 7, nil
+        end
+        local loaded = Fake.vm(state)
+        loaded.env.prototypes = {tile = TILES_SPACE_AGE}
+        loaded.env.game = nil; loaded.load(); loaded.env.game = Fake.game(state)
+        if migrate then loaded.migrate() end
+        if warm then loaded.vehicle_speed.trajectory(car, goal.path, goal.path_clearance, nil, goal) end
+        return loaded
+      end})
+    assert(result.max_corridor <= result.available, string.format("detour upgrade breached corridor: %.4f > %.4f",
+      result.max_corridor, result.available))
+    assert_safe_sim(result, "detour upgrade")
+    return direction, projected_s, result.max_corridor
+  end
+  local direction, projected_s, deviation = replay(false, false, false)
+  assert(direction ~= Fake.defines().riding.direction.straight, "fixture missed the steering change")
+  for _, migrate in ipairs({false, true}) do
+    for _, warm in ipairs({false, true}) do
+      local upgraded_direction, resumed_s, resumed_deviation = replay(true, migrate, warm)
+      assert(upgraded_direction == direction, "upgrade flipped steering on the first resumed tick")
+      assert(resumed_s == projected_s and resumed_deviation == deviation, "upgrade changed the detour replay")
+    end
+  end
+  print(string.format("  tick-92 detour upgrade peak deviation %.6f tiles", deviation))
+end)
+
+test("revision 5 save resumes mid-slalom when its curve length differs from the rebuild", function()
+  local raw_s
+  local result = simulate({points = make_slalom15(), margin = 5, tiles = TILES_SPACE_AGE,
+    observe = function(tick, car, data, state)
+      if tick == 196 then
+        local resumed = data.vehicle_trajectory
+        assert(resumed.revision == Trajectory.REVISION and math.abs(resumed.source - raw_s) < 3,
+          "legacy upgrade resumed on the wrong slalom leg")
+        assert(math.abs(resumed.s - raw_s) > 30, "fixture needs substantially different curve lengths")
+      end
+      if tick ~= 195 then return end
+      local goal, progress = data.goals[1], data.vehicle_trajectory
+      raw_s = progress.source
+      local reference = goal.vehicle_reference
+      -- Model a revision 5 curve that retained the raw legs. Its saved arc
+      -- length is the raw-path distance here, unlike the shorter rebuild.
+      reference.geometry = Trajectory.build(goal.path, 0)
+      reference.revision, reference.route_model = 5, nil
+      progress.s, progress.revision, progress.source = raw_s, 5, nil
+      local loaded = Fake.vm(state)
+      loaded.env.prototypes = {tile = TILES_SPACE_AGE}
+      loaded.env.game = nil; loaded.load(); loaded.env.game = Fake.game(state)
+      loaded.migrate()
+      return loaded
+    end})
+  assert_safe_sim(result, "revision 5 slalom upgrade")
+end)
+
 test("detour bridges require at least 5% predicted savings over the two S-bends", function()
   local points = {point(0, 0), point(120, 0), point(120, 5), point(160, 5), point(160, 0), point(280, 0)}
   local margin = 4

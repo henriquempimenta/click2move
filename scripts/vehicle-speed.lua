@@ -905,6 +905,44 @@ local function commit_reference(owner, path, plan)
   plan.committed = true
 end
 
+local function resume_frame(plan, vehicle, path, index, minimum_s, history, old, travel)
+  local geometry = plan.geometry
+  local distances = geometry.path_distances
+  local source = history.source
+  if not source and old and old.geometry and old.revision == history.revision
+      and old.path and same_route(old.path, path) and history.s
+      and history.s >= 0 and history.s <= old.geometry.total_length then
+    source = Trajectory.source_distance(old.geometry, history.s)
+  end
+  if not (source and source >= 0 and source <= distances[#distances]) then
+    -- Older long routes may have no saved curve. Locate the car along the
+    -- current raw leg, keeping the search close to that part of the route.
+    local previous = math.max(1, math.min(index, #path) - 1)
+    local next_index = math.min(#path, previous + 1)
+    local a, b = path[previous].position, path[next_index].position
+    local dx, dy = b.x - a.x, b.y - a.y
+    local position = vehicle.position
+    local length_sq = dx * dx + dy * dy
+    local t = length_sq > 0 and math.max(0, math.min(1,
+      ((position.x - a.x) * dx + (position.y - a.y) * dy) / length_sq)) or 0
+    source = distances[previous] + t * (distances[next_index] - distances[previous])
+    travel = 0
+  end
+  -- Allow for both curves' lateral allowance and travel since the last update.
+  local slack = 2 * plan.corridor + REACTION_TILES
+  local first_s = math.max(minimum_s or 0, Trajectory.at_source(geometry, source - slack))
+  local last_s = Trajectory.at_source(geometry, source + slack + travel)
+  local hx, hy
+  local speed = vehicle.speed or 0
+  if math.abs(speed) > MIN_CORNER_SPEED then
+    local radians = vehicle.orientation * TAU
+    local direction = speed < 0 and -1 or 1
+    hx, hy = math.sin(radians) * direction, -math.cos(radians) * direction
+  end
+  return Trajectory.resume_frame(geometry, vehicle.position, Trajectory.at_source(geometry, source),
+    first_s, last_s, plan.corridor, hx, hy)
+end
+
 -- Highest speed for the vehicle now, forwards or in reverse, or nil when its
 -- prototype does not describe braking and turning.
 ---@param vehicle LuaEntity
@@ -915,38 +953,51 @@ end
 ---@param interval_step? number distance travelled over a full update interval, when `step` is
 --- shorter because the vehicle is controlled every tick; context.interval_limit then gives
 --- the limit for leaving per-tick control
----@return number?
-function VehicleSpeed.control(vehicle, path, index, clearance, step, state, context, interval_step)
+---@param previous_waypoint? integer waypoint before the latest proximity scan, for legacy saves
+---@return number?, MapPosition?, boolean?, integer?, boolean? repath
+function VehicleSpeed.control(vehicle, path, index, clearance, step, state, context, interval_step, previous_waypoint)
   if not path or #path == 0 then return nil end
   local owner = state and state.goals and state.goals[1]
   local plan = profile(path, vehicle, clearance, context, owner)
   if not plan then return nil end
-  commit_reference(owner, path, plan)
   index = math.max(1, math.min(index, #path))
   local position, geometry = vehicle.position, plan.geometry
   local history = state and state.vehicle_trajectory
-  local reference_s = history and history.revision == Trajectory.REVISION
-    and history.path == path and history.entity == vehicle and history.s or nil
+  local same_motion = history and history.path == path and history.entity == vehicle
+  local rebuild = same_motion and history.revision ~= Trajectory.REVISION
+  local reference_s = same_motion and not rebuild and history.s or nil
   -- Explicit waypoint steering has already accepted every node before index.
   -- The vehicle body may reach a corner before its centre does; do not keep
   -- braking for that old corner after steering has moved to the next leg.
   local minimum_s = not plan.smooth and geometry.waypoint_s[math.max(1, index - 1)] or nil
   if minimum_s and index > 1 then minimum_s = math.min(geometry.total_length, minimum_s + 0.000001) end
-  local s, offset, signed_offset, tx, ty, curvature_now, segment_index =
-    project_frame(geometry, position, index, minimum_s, reference_s)
-  if not reference_s and plan.smooth then
-    -- A first proximity scan can already be several raw nodes ahead. Compare
-    -- the start too, instead of mistaking the current line for off-route ground.
-    local start_s, start_offset, start_signed, start_tx, start_ty, start_curv, start_index =
-      project_frame(geometry, position, 1)
-    if start_offset < offset then
-      s, offset, signed_offset, tx, ty, curvature_now, segment_index =
-        start_s, start_offset, start_signed, start_tx, start_ty, start_curv, start_index
+  local s, offset, signed_offset, tx, ty, curvature_now, segment_index
+  if rebuild then
+    s, offset, signed_offset, tx, ty, curvature_now, segment_index =
+      resume_frame(plan, vehicle, path, previous_waypoint or index, minimum_s, history, owner and owner.vehicle_reference, step)
+    if not s then return 0, nil, nil, nil, true end
+  else
+    s, offset, signed_offset, tx, ty, curvature_now, segment_index =
+      project_frame(geometry, position, index, minimum_s, reference_s)
+    if not reference_s and plan.smooth then
+      -- A first proximity scan can already be several raw nodes ahead. Compare
+      -- the start too, instead of mistaking the current line for off-route ground.
+      local start_s, start_offset, start_signed, start_tx, start_ty, start_curv, start_index =
+        project_frame(geometry, position, 1)
+      if start_offset < offset then
+        s, offset, signed_offset, tx, ty, curvature_now, segment_index =
+          start_s, start_offset, start_signed, start_tx, start_ty, start_curv, start_index
+      end
     end
   end
+  local source = Trajectory.source_distance(geometry, s)
+  local room = plan.corridor - path_offset(path, geometry.path_distances, source, position)
+  if rebuild and room < 0 then return 0, nil, nil, nil, true end
+  commit_reference(owner, path, plan)
   if state then
     local progress = history or {}
     progress.path, progress.entity, progress.s, progress.revision = path, vehicle, s, Trajectory.REVISION
+    progress.source = source
     state.vehicle_trajectory = progress
   end
   local reached, advances = index, 0
@@ -1028,9 +1079,6 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
     target_pos = path[index].position
     target_x, target_y = target_pos.x, target_pos.y
   end
-
-  local room = plan.corridor - path_offset(path, geometry.path_distances,
-    Trajectory.source_distance(geometry, s), position)
 
   -- Populate zero-alloc tracking & coasting state on the per-tick context.
   if context and context.vehicle == vehicle then

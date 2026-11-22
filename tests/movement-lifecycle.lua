@@ -677,6 +677,9 @@ test("car preview draws recorded and usable margins and the exact curve without 
   local path = {{position = {x = 0, y = 0}}, {position = {x = 40, y = 0}}, {position = {x = 40, y = 40}}}
   runtime.path(1, path)
   local data = runtime.pd.get_all()[1]
+  local rendered = data.goals[1].rendering.path_objects
+  runtime.pathfinding.request_paths_for_player(1, true)
+  assert(data.goals[1].rendering.path_objects == rendered, "first preview refresh rebuilt the committed curve")
   local geometry, available, tracking = runtime.vehicle_speed.trajectory(vehicle, path, 2)
   local cyan, orange, magenta = 0, 0, 0
   for _, object in ipairs(data.goals[1].rendering.path_objects) do
@@ -815,7 +818,7 @@ test("debug settings ignore an actor destroyed before scheduled cleanup", functi
   assert(not runtime.pd.get_all()[1])
 end)
 
-test("obsolete saved curve anchors are discarded when reference construction changes", function()
+test("legacy anchors without curve geometry recover from the current raw leg", function()
   local state = engine()
   local vehicle = {valid = true, name = "car", type = "car", speed = .1, orientation = .25,
     position = {x = 5, y = 0}, surface = state.surface,
@@ -837,6 +840,36 @@ test("obsolete saved curve anchors are discarded when reference construction cha
     assert(math.abs(actual[2].x - expected[2].x) < 1e-10 and math.abs(actual[2].y - expected[2].y) < 1e-10)
     assert(math.abs(data.vehicle_trajectory.s - expected_progress) < 1e-10)
     assert(data.vehicle_trajectory.revision == current_revision)
+  end
+end)
+
+test("an invalid revision upgrade brakes straight and repaths from the stopped pose", function()
+  for _, bad_heading in ipairs({false, true}) do
+    local state = engine(10)
+    local vehicle = {valid = true, name = "car", type = "car", speed = .25, orientation = bad_heading and .75 or .25,
+      position = {x = 10, y = bad_heading and 0 or 5}, surface = state.surface,
+      prototype = {braking_force = 10000 / 3, weight = 700, rotation_speed = .015,
+        friction_force = .002, collision_box = state.character.prototype.collision_box}}
+    vehicle.get_driver = function() return state.character end
+    state.player.vehicle, state.player.physical_vehicle = vehicle, vehicle
+    local runtime = vm(state); runtime.env.prototypes = {tile = {}}; runtime.init(); runtime.command(40)
+    local path = {{position = {x = 0, y = 0}}, {position = {x = 40, y = 0}}}
+    runtime.path(1, path)
+    local data = runtime.pd.get_all()[1]
+    data.current_waypoint = 2
+    data.vehicle_trajectory = {path = path, entity = vehicle, s = 100, revision = 5, source = 10}
+    runtime.tick(10)
+    local riding = runtime.env.defines.riding
+    assert(vehicle.riding_state.acceleration == riding.acceleration.braking
+      and vehicle.riding_state.direction == riding.direction.straight)
+    assert(state.next_path == 1, "repath started while the car was still rolling")
+    local loaded = vm(state)
+    loaded.env.game = nil; loaded.load(); loaded.env.game = Fake.game(state)
+    vehicle.position, vehicle.speed = {x = 11, y = vehicle.position.y}, 0
+    loaded.tick()
+    assert(state.next_path == 2, "stopping did not schedule a new path on the next tick")
+    assert(state.requests[2].start == vehicle.position and state.requests[2].goal == data.goals[1].position)
+    assert(not data.vehicle_trajectory and not data.goals[1].path and data.current_waypoint == 1)
   end
 end)
 

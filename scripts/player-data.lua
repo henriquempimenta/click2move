@@ -35,7 +35,7 @@ local PlayerData = {}
 ---@field goals MoveGoal[]
 ---@field vehicle_reapproach? boolean
 ---@field vehicle_speed_sample? {tick: uint32, speed: number, accelerating: boolean}
----@field vehicle_trajectory? {path: PathfinderWaypoint[], entity: LuaEntity, s: number, revision: number}
+---@field vehicle_trajectory? {path: PathfinderWaypoint[], entity: LuaEntity, s: number, revision: number, source?: number}
 ---@field vehicle_acceleration? number fastest acceleration seen on this route, tiles per tick per tick
 ---@field vehicle_last_position? MapPosition
 ---@field vehicle_moved_tick? uint32

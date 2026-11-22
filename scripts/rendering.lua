@@ -80,7 +80,6 @@ local function draw_path(player, data, goal, index, surface)
   state.preview = data.preview
   local vehicle = data.move_entity and data.move_entity.type ~= "character"
   local debug = config.debug_margins or config.debug_curve or config.debug_bezier
-  state.curve_reference = debug and goal.vehicle_reference or nil
   local color = debug and {r = 1, g = 0.85, b = 0.1, a = 0.95} or copy_color(player.color, (vehicle and 0.5 or 0.9) * (index > 1 and 0.5 or 1))
   local points = {}
   for _, waypoint in ipairs(goal.path or {}) do
@@ -153,11 +152,12 @@ function Rendering.render_goal(player_index, data, goal, index)
     end
   end
   local config = Config.get(player_index)
+  local debug = config.debug_curve or config.debug_bezier or config.debug_margins
   if not state.drawn or state.path ~= goal.path or state.debug_margins ~= config.debug_margins
       or state.debug_curve ~= config.debug_curve or state.debug_bezier ~= config.debug_bezier or state.preview ~= data.preview
-      or ((config.debug_curve or config.debug_bezier or config.debug_margins)
-        and state.curve_reference ~= goal.vehicle_reference) then
+      or (debug and state.curve_reference ~= goal.vehicle_reference) then
     draw_path(player, data, goal, index, surface)
+    state.curve_reference = debug and goal.vehicle_reference or nil
   end
 end
 
