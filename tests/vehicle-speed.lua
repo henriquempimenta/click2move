@@ -805,5 +805,32 @@ test("local terrain friction lookahead slows for ice ahead without rebuilding tr
   end
 end)
 
+local function upvalue(fn, name)
+  for index = 1, 200 do
+    local key, value = debug.getupvalue(fn, index)
+    if key == name then return value end
+    if not key then break end
+  end
+  error("missing upvalue " .. name)
+end
+
+test("travel-time ranking reads no cusp from a rounding-length joining line", function()
+  local _, runtime = fixture(CAR, 1)
+  local travel_time = upvalue(upvalue(upvalue(runtime.vehicle_speed.control, "profile"), "build_options"), "travel_time")
+  local model = {brake = .0024, friction = .002, accel = .0053, v_max = 1.6, rotation = .015, tank = false}
+  local function line_piece(a, b, tangent)
+    local dx, dy = b.x - a.x, b.y - a.y
+    local length = math.sqrt(dx * dx + dy * dy)
+    return {kind = "line", a = a, b = b, length = length, tangent = tangent or {x = dx / length, y = dy / length}}
+  end
+  local straight = travel_time(model, {line_piece(point(0), point(50)), line_piece(point(50), point(100))})
+  -- The engine's rounding leaves ~1e-8 long joins whose heading is arbitrary.
+  local joined = travel_time(model, {line_piece(point(0), point(50)),
+    line_piece(point(50), point(50 + 2e-8), {x = 0, y = 1}), line_piece(point(50 + 2e-8), point(100))})
+  near(joined, straight, 1e-4, "a numerical join was ranked as two cusps")
+  local cusp = travel_time(model, {line_piece(point(0), point(50)), line_piece(point(50), point(50, 50))})
+  assert(cusp > straight * 1.5, "a real cusp must still cost a crawl")
+end)
+
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end
 print(#tests .. " vehicle speed tests passed")

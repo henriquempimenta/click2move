@@ -15,11 +15,16 @@ Trajectory.REVISION = 6
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 local TAU = 2 * math.pi
 local PROJECT_NEIGHBORS = 2
+-- Projections this close in offset are ties (overlapping legs).
+local TIE_DISTANCE = 1e-4
 local SIMPLIFY_NODES = 64
 local SIMPLIFY_WORK = 2048
 local MERGE_CORNERS = 8
 local MERGE_EDGES = 64
 local MERGE_WORK = 8192
+-- Set for one build: whether 2-corner chamfer merges keep the strict shares,
+-- and whether a wider share was used.
+local strict_chamfers, widened_chamfer = false, false
 -- Racing lines are built to this share of the clearance; the rest absorbs
 -- the certificate's sampling interval.
 local RACING_SHARE = .9
@@ -29,6 +34,8 @@ local RACING_WORK = 2048
 -- At most this many corners are smoothed by one curve across them.
 local BRIDGE_CORNERS = 4
 local BRIDGE_WORK = 16384
+-- Share of the bridge budget the 4-corner obstacle detour may spend.
+local DETOUR_WORK = 4096
 local POLISH_WORK = 8192
 local TERMINAL_WORK = 1024
 local TERMINAL_PIECES = 16
@@ -173,9 +180,8 @@ local function simplify(points, clearance, protected, work)
     end
   end
   local result = {points[1]}
-  local chunk_size = (#points <= 512 and work.limit >= #points) and (#points - 1) or SIMPLIFY_NODES
-  for first = 1, #points - 1, chunk_size do
-    local stack = {{first, math.min(first + chunk_size, #points), true}}
+  for first = 1, #points - 1, SIMPLIFY_NODES do
+    local stack = {{first, math.min(first + SIMPLIFY_NODES, #points), true}}
     while #stack > 0 do
       local range = table.remove(stack)
       local from, to = range[1], range[2]
@@ -205,16 +211,20 @@ local function simplify(points, clearance, protected, work)
       end
     end
   end
-  -- Post-pass for compact paths: top-down DP can split at an intermediate corner
-  -- whose distance to the end-to-end chord is slightly larger than the true corner
-  -- (e.g. grid-jog+90 with a 150-tile approach). Collapse any un-protected
-  -- adjacent simplified legs whose combined chord stays within clearance.
-  if #points <= SIMPLIFY_NODES and #result >= 3 and active(work) then
+  -- Post-pass: top-down DP can split at an intermediate corner whose
+  -- distance to the end-to-end chord is slightly larger than the true corner
+  -- (e.g. grid-jog+90 with a 150-tile approach), and every chunk boundary is
+  -- kept (seams along a long staircase). Collapse such an un-protected joint
+  -- when the combined chord stays within clearance. Longer paths only revisit
+  -- their chunk seams, so other joints keep the chunked simplification.
+  local compact = #points <= SIMPLIFY_NODES
+  if #result >= 3 and active(work) then
     local idx = 2
     while idx <= #result - 1 and active(work) do
       local prev_pt, cur_pt, next_pt = result[idx - 1], result[idx], result[idx + 1]
       local from_orig, to_orig = prev_pt.original_index, next_pt.original_index
-      if not protected[cur_pt.original_index] and to_orig > from_orig + 1
+      local seam = (cur_pt.original_index - points[1].original_index) % SIMPLIFY_NODES == 0
+      if (compact or seam) and not protected[cur_pt.original_index] and to_orig > from_orig + 1
           and spend(work, to_orig - from_orig + 2) then
         local a, b = prev_pt.position, next_pt.position
         local maximum, forced = 0, false
@@ -224,7 +234,11 @@ local function simplify(points, clearance, protected, work)
           local err = segment_distance_sq(p.x, p.y, a, b)
           if err > maximum then maximum = err end
         end
-        if not forced and not (a.x == b.x and a.y == b.y) and maximum <= clearance * clearance then
+        -- A merge must not raise the error later corners lose from their
+        -- clearance (racing subtracts it); along a staircase it does not grow.
+        local kept = math.max(cur_pt.incoming_error or 0, next_pt.incoming_error or 0) + 1e-6
+        local limit = math.min(clearance * clearance, kept * kept)
+        if not forced and not (a.x == b.x and a.y == b.y) and maximum <= limit then
           next_pt.incoming_error = math.sqrt(maximum)
           table.remove(result, idx)
         else
@@ -320,11 +334,16 @@ local function merged_fillet(points, corners, original, first, last, clearance, 
   -- For 2-corner chamfers, also try wider shares when the chamfer shortcut
   -- pushes the exterior vertex inward. Keep 3+ corner merges strict so a
   -- 4-corner 180-deg hairpin never partially merges 3 corners at high margin.
-  local shares = (last == first + 1) and {1, .95, 1.25, 1.5, 1.8, 2.2} or {1, .95}
+  -- On a short jog the wide arc can swallow the joints its opposite-turning
+  -- neighbours need for S-bend bridges, leaving them tight fillets instead.
+  -- Trajectory.build then also tries the strict shares and keeps the faster.
+  local wide = last == first + 1 and not strict_chamfers
+  local shares = wide and {1, .95, 1.25, 1.5, 1.8, 2.2} or {1, .95}
   for _, share in ipairs(shares) do
     local trim = math.min(radius_limit * share * tangent_half, max_trim)
     local radius = trim / tangent_half
     if trim >= min_trim and radius > largest then
+      if share > 1 then widened_chamfer = true end
       local sign = sweep > 0 and 1 or -1
       local entry_trim = trim == to_vertex + incoming / 2 and incoming / 2 or trim - to_vertex
       local exit_trim = trim == from_vertex + outgoing / 2 and outgoing / 2 or trim - from_vertex
@@ -826,8 +845,8 @@ local function bridge(points, corners, covered, first, last, clearance, original
   end
   local best, best_radius
   if last == first + 1 and first_turn ~= second_turn then
-    for _, fraction in ipairs({.1, .2, .3, .45, .6, .75, .85}) do
-      for _, share in ipairs({1, .88, .75, .5}) do
+    for _, fraction in ipairs({.1, .2, .3, .45, .6, .8}) do
+      for _, share in ipairs({1, .5}) do
         if not construct(work, 16) then break end
         local pieces, radius = lane_shift(p0, t0, p1, t1, entry.position, exit.position, fraction, share)
         if pieces and radius > minimum and (not best_radius or radius > best_radius) and certified(pieces)
@@ -950,7 +969,7 @@ local function detour_bridge(points, corners, covered, first, clearance, origina
         local right_pieces, right_r = lane_shift(p_mid, u_plat, p1, u1, c3_s, c4.position, frac, share)
         if left_pieces and right_pieces then
           local radius = math.min(left_r, right_r)
-          if radius > math.max(current * 0.95, best_radius or 0, math.min(11.0, clearance * 4)) then
+          if radius > math.max(current * RACING_GAIN, best_radius or 0, math.min(11.0, clearance * 4)) then
             local pieces = {}
             for _, pc in ipairs(left_pieces) do
               pc.on_path = nil
@@ -1030,12 +1049,16 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
     for inside = chosen.first_corner, chosen.last_corner do used[inside], corners[inside] = true, nil end
     corners[chosen.first_corner] = chosen
   end
+  -- Obstacle detours are only candidates: each must beat the two S-bend
+  -- shifts it would replace, so it can never lower a corner radius, and its
+  -- bounded budget leaves the S-bend, U-turn and general bridges their share.
+  local detours = {}
+  local detour_work = budget(DETOUR_WORK, work)
   for first = 2, #points - 4 do
-    if not active(work) then break end
+    if not active(detour_work) then break end
     if not member[first] and not member[first + 1] and not member[first + 2] and not member[first + 3]
         and whole(first, first + 3) then
-      local det = detour_bridge(points, corners, covered, first, clearance, original, work)
-      if det then apply(det) end
+      detours[#detours + 1] = detour_bridge(points, corners, covered, first, clearance, original, detour_work)
     end
   end
   local function turn_at(index)
@@ -1058,6 +1081,22 @@ local function bridge_corners(points, corners, covered, clearance, original, wor
       if first >= 2 and not member[first] and not member[last] and whole(first, last)
           and turn_at(first) * turn_at(last) < 0 and shifts[first] == nil then
         shifts[first] = candidate(first, last)
+      end
+    end
+  end
+  for _, det in ipairs(detours) do
+    local first = det.first_corner
+    if whole(first, first + 3) then
+      -- The tightest corner left if the two S-bend shifts were used instead.
+      local rival = math.huge
+      for _, pair in ipairs({first, first + 2}) do
+        if shifts[pair] == nil then shifts[pair] = candidate(pair, pair + 1) end
+        rival = math.min(rival, shifts[pair] and shifts[pair].radius
+          or math.min(radius[pair] or math.huge, radius[pair + 1] or math.huge))
+      end
+      if det.radius > math.max(det.current, rival) * RACING_GAIN then
+        apply(det)
+        shifts[first], shifts[first + 2] = false, false
       end
     end
   end
@@ -1315,12 +1354,57 @@ local function terminal_curve(plan, original, clearance, work)
   for _, segment in ipairs(replacement) do append(plan, segment, piece_length(segment)) end
 end
 
+-- Lines between the simplified points, joined by each point's corner.
+-- Appending writes each piece's offsets, so the last assembly owns them.
+local function assemble(plan, points, corners)
+  plan.segments, plan.total_length = {}, 0
+  local position, cursor_source, source_index, cursor = points[1].position, points[1].source, points[1].index, 2
+  while cursor <= #points do
+    local corner, p = corners[cursor], points[cursor]
+    append_line(plan, position, corner and corner.a or p.position,
+      cursor_source, corner and corner.path_start or p.source, source_index, p.index)
+    if corner and corner.pieces then
+      for _, piece in ipairs(corner.pieces) do append(plan, piece, piece_length(piece)) end
+      cursor = (corner.last_corner or cursor) + 1
+      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
+    elseif corner then
+      append(plan, corner, corner.radius * math.abs(corner.sweep))
+      cursor = (corner.last_corner or cursor) + 1
+      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
+    else
+      position, cursor_source, source_index, cursor = p.position, p.source, p.index, cursor + 1
+    end
+  end
+end
+
+local build_plan
+
+-- A wide 2-corner chamfer merge can cost more than it gains on a short jog.
+-- When one was used and a travel-time ranking is available, build once more
+-- with strict chamfers and keep the faster plan. Both builds are
+-- deterministic, so every peer makes the same choice.
 ---@param path PathfinderWaypoint[]
 ---@param clearance? number usable clearance; nil/zero keeps the original polyline
 ---@param work_limit? integer deterministic work budget
 ---@param opts? table|fun(segments: table[]): number
 ---@return table plan
 function Trajectory.build(path, clearance, work_limit, opts)
+  strict_chamfers, widened_chamfer = false, false
+  local plan = build_plan(path, clearance, work_limit, opts)
+  local score = type(opts) == "function" and opts or type(opts) == "table" and opts.score
+  if widened_chamfer and score and #plan.segments <= 128 then
+    strict_chamfers = true
+    local strict = build_plan(path, clearance, work_limit, opts)
+    strict_chamfers = false
+    if #strict.segments <= 128 and score(strict.segments) < score(plan.segments) then
+      strict.strict_chamfers = true
+      return strict
+    end
+  end
+  return plan
+end
+
+build_plan = function(path, clearance, work_limit, opts)
   local score, target_radius
   if type(opts) == "function" then
     score = opts
@@ -1346,6 +1430,7 @@ function Trajectory.build(path, clearance, work_limit, opts)
   local original = collapse(path, distances)
   local points = original
   local corners = {}
+  local unbridged
   if clearance and clearance > 0 then
     local work, racing_work = budget(MERGE_WORK, shared), budget(RACING_WORK, shared)
     local original_corners = {}
@@ -1459,26 +1544,38 @@ function Trajectory.build(path, clearance, work_limit, opts)
         corners[index] = race or corner
       end
     end
+    if score then
+      unbridged = {}
+      for index, corner in pairs(corners) do unbridged[index] = corner end
+    end
     bridge_corners(points, corners, covered, clearance, original, bridge_work, target_radius)
+    if unbridged then
+      local changed = false
+      for index = 2, #points - 1 do
+        if corners[index] ~= unbridged[index] then changed = true; break end
+      end
+      if not changed then unbridged = nil end
+    end
     plan.merge_work = work.used
     plan.racing_work = racing_work.used
     plan.bridge_work = bridge_work.used
   end
-  local position, cursor_source, source_index, cursor = points[1].position, points[1].source, points[1].index, 2
-  while cursor <= #points do
-    local corner, p = corners[cursor], points[cursor]
-    append_line(plan, position, corner and corner.a or p.position,
-      cursor_source, corner and corner.path_start or p.source, source_index, p.index)
-    if corner and corner.pieces then
-      for _, piece in ipairs(corner.pieces) do append(plan, piece, piece_length(piece)) end
-      cursor = (corner.last_corner or cursor) + 1
-      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
-    elseif corner then
-      append(plan, corner, corner.radius * math.abs(corner.sweep))
-      cursor = (corner.last_corner or cursor) + 1
-      position, cursor_source, source_index = corner.b, corner.path_end, points[cursor - 1].index
-    else
-      position, cursor_source, source_index, cursor = p.position, p.source, p.index, cursor + 1
+  assemble(plan, points, corners)
+  -- Bridges are chosen by radius. Where a travel-time model is available,
+  -- keep them only if they are faster than the corners they replaced: a
+  -- longer outer-wall line can lose more than its wider turns gain.
+  if unbridged and #plan.segments <= 128 then
+    local alternative = {segments = {}, total_length = 0}
+    assemble(alternative, points, unbridged)
+    local cost = (#plan.segments + #alternative.segments + 4) * 12
+    if #alternative.segments <= 128 and spend(shared, cost) then
+      plan.bridge_scoring_work = cost
+      if score(alternative.segments) < score(plan.segments) then
+        plan.segments, plan.total_length, plan.bridges_rejected = alternative.segments, alternative.total_length, true
+      else
+        -- Both lists share corner pieces, and appending sets their offsets.
+        assemble(plan, points, corners)
+      end
     end
   end
   if clearance and clearance > 0 then
@@ -1617,7 +1714,18 @@ function Trajectory.project(plan, position, path_index, minimum_s, reference_s)
     local segment = plan.segments[index]
     if segment.end_s >= floor then
       local s, offset = project_segment(segment, position, floor)
-      if not best_distance or offset < best_distance or (offset == best_distance and s < best_s) then
+      local better = not best_distance or offset < best_distance - TIE_DISTANCE
+      if not better and offset <= best_distance + TIE_DISTANCE then
+        -- Overlapping legs (an exact reversal) are equally near. Keep the
+        -- progress already made: prefer a point not behind reference_s, then
+        -- the earliest. A vehicle reversing from the cusp thus follows the
+        -- outgoing leg instead of sliding back along the one it arrived on.
+        local behind, best_behind = reference_s and s < reference_s - TIE_DISTANCE,
+          reference_s and best_s < reference_s - TIE_DISTANCE
+        if behind ~= best_behind then better = best_behind
+        else better = s < best_s or (s == best_s and offset < best_distance) end
+      end
+      if better then
         best_s, best_distance, best_index = s, offset, index
       end
     end

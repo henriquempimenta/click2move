@@ -669,9 +669,11 @@ local function private(fn, name)
   end
   error("missing test fixture upvalue " .. name)
 end
+-- Trajectory.build wraps the single construction pass.
+local build_pass = private(Trajectory.build, "build_plan")
 
 test("bend scoring measures the surviving arcs after an empty correction disappears", function()
-  local polish = private(Trajectory.build, "polish_bends")
+  local polish = private(build_pass, "polish_bends")
   local connect, score = private(polish, "arc_line_arc"), private(polish, "bend_score")
   local pieces = connect(point(0), point(1), point(10 + 16 * math.sin(.5), 16 * (1 - math.cos(.5))),
     point(math.cos(.5), math.sin(.5)), 1, 1, 1, 16)
@@ -686,10 +688,11 @@ test("bend scoring measures the surviving arcs after an empty correction disappe
 end)
 
 test("bend selection prefers the actual surviving radius over a larger nominal proposal", function()
-  local polish = private(Trajectory.build, "polish_bends")
-  local fillet = private(Trajectory.build, "fillet")
-  local append, append_line = private(Trajectory.build, "append"), private(Trajectory.build, "append_line")
-  local make_budget = private(Trajectory.build, "budget")
+  local polish = private(build_pass, "polish_bends")
+  local fillet = private(build_pass, "fillet")
+  local append, append_line = private(build_pass, "append"),
+    private(private(build_pass, "assemble"), "append_line")
+  local make_budget = private(build_pass, "budget")
   local angle, trim = .5, math.tan(.25)
   local q = point(10 + 32 * math.sin(angle), 32 * (1 - math.cos(angle)))
   local points = path({point(0), point(q.x - q.y / math.tan(angle)),
@@ -747,7 +750,7 @@ test("direct piece positions match route sampling without aliasing its geometry"
 end)
 
 test("scalar projection preserves endpoint floors and shallow-arc tracking distances", function()
-  local arc_from = private(private(Trajectory.build, "terminal_curve"), "arc_from")
+  local arc_from = private(private(build_pass, "terminal_curve"), "arc_from")
   local project = private(Trajectory.project, "project_segment")
   -- Slow reference: project an angle, then sample the actual point. This
   -- independently checks the rationalized distance used by the hot path.
@@ -809,8 +812,8 @@ test("scalar projection preserves endpoint floors and shallow-arc tracking dista
 end)
 
 test("clearance certificates pair both chord endpoints with the same finite leg", function()
-  local certify = private(private(Trajectory.build, "certify"), "certify_pieces")
-  local make_budget = private(Trajectory.build, "budget")
+  local certify = private(private(build_pass, "certify"), "certify_pieces")
+  local make_budget = private(build_pass, "budget")
   local original = path({point(0), point(0, 10), point(10, 10)})
   local diagonal = {kind = "line", a = point(0), b = point(10, 10), length = math.sqrt(200),
     tangent = point(math.sqrt(.5), math.sqrt(.5))}
@@ -851,8 +854,8 @@ test("every optional stage shares one build budget and safely handles exhaustion
 end)
 
 test("construction attempts debit both budgets before acceptance or rejection", function()
-  local make_budget = private(Trajectory.build, "budget")
-  local construct = private(private(Trajectory.build, "polish_bends"), "construct")
+  local make_budget = private(build_pass, "budget")
+  local construct = private(private(build_pass, "polish_bends"), "construct")
   -- Either the stage or the shared build can be the limiting budget. A
   -- charged attempt counts even when its caller later rejects the shape.
   for _, limits in ipairs({{8, 16}, {16, 8}}) do
@@ -912,7 +915,9 @@ test("a worse vehicle-cost refit restores the banked certified reference", funct
     return 1
   end
   local plan = Trajectory.build(path(points), 2, nil, reject)
-  assert(calls >= 2 and calls <= 3 and plan.refit_rejected and plan.scoring_work > 0)
+  -- Two more calls when bridges are scored against the plain corners.
+  assert(calls >= 2 and calls <= (plan.bridge_scoring_work and 5 or 3) and plan.refit_rejected
+    and plan.scoring_work > 0)
   local sum = 0
   for key, val in pairs(plan) do
     if type(key) == "string" and key:match("_work$") and key ~= "build_work" then sum = sum + val end

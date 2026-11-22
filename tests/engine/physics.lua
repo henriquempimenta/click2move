@@ -80,6 +80,7 @@ script.on_event(defines.events.on_tick, function(event)
       actor.friction_modifier = case.friction
       case.limit = VehicleSpeed.limit(actor, case.path, 2, 2, 0)
       assert(case.limit > 0 and case.limit < math.huge, name(case) .. " returned an invalid limit")
+      case.predicted = VehicleSpeed.stopping_distance(actor, case.limit)
       actor.speed = case.limit
       actor.riding_state = {acceleration = defines.riding.acceleration.braking,
         direction = defines.riding.direction.straight}
@@ -98,8 +99,16 @@ script.on_event(defines.events.on_tick, function(event)
     if actor.speed == 0 then
       if not case.stopped then
         case.stopped = event.tick
-        print(string.format("C2M_PHYSICS_STOP %s limit=%.9f traveled=%.6f ticks=%d", name(case),
-          case.limit, traveled, event.tick - probe.armed))
+        print(string.format("C2M_PHYSICS_STOP %s limit=%.9f traveled=%.6f predicted=%.6f ticks=%d", name(case),
+          case.limit, traveled, case.predicted, event.tick - probe.armed))
+        -- The model may only overestimate: one tick of travel covers the
+        -- engine moving before braking takes hold.
+        assert(traveled <= case.predicted + case.limit + .01, string.format(
+          "%s stopped in %.3f tiles, predicted %.3f", name(case), traveled, case.predicted))
+        -- Yet it must not be so pessimistic that it ignores the engine's
+        -- fuel braking (2.1) or friction: a loose bound catches a wrong law.
+        assert(case.predicted <= traveled * 1.2 + 2, string.format(
+          "%s predicted %.3f tiles for a %.3f tile stop", name(case), case.predicted, traveled))
       end
       finished = finished + 1
     end

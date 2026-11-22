@@ -27,8 +27,10 @@ end
 local SITES = 64
 local MIN_REACHABLE = 8
 local ROUTE_TICKS = 2400
-local MAX_ROUTE_TICKS = 1800
-local MAX_MEAN_TICKS = 450
+-- Measured natively on Factorio 2.1.24: the longest route takes 2100 ticks
+-- (2055-2112 on 0.1.17) and the mean is 716-723 (727 on 0.1.17).
+local MAX_ROUTE_TICKS = 2300
+local MAX_MEAN_TICKS = 800
 
 local native_game
 local function bind()

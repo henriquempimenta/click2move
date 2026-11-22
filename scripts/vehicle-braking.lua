@@ -7,6 +7,14 @@ local hovercrafts = {
   ["laser-hovercraft"] = true
 }
 
+-- Hovercrafts keep a drift velocity of their own, outside vehicle.speed, so
+-- the native braking model cannot predict where they stop.
+---@param vehicle LuaEntity
+---@return boolean
+function VehicleBraking.drifts(vehicle)
+  return hovercrafts[vehicle.name] == true
+end
+
 -- Returns the speed/position tolerances and observation time for a stopped
 -- vehicle. Hovercrafts' New mode has sub-tile jitter even with no control input.
 ---@param vehicle LuaEntity

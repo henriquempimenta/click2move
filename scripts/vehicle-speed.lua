@@ -7,7 +7,8 @@
   - braking removes braking_force / weight / 3600 * T^2 from half the square
     of the speed per tick, where T is the burning fuel's top speed multiplier
     with its quality bonus (1 with an empty burner); exoskeletons and vehicle
-    quality do not change it;
+    quality do not change it. Factorio 2.0 ignores the fuel here (T = 1);
+    tests/engine/physics.lua measures both;
   - acceleration adds consumption * engine_effectivity / weight / 3600 * A *
     (1 + B) * T^2 to half the square of the speed per tick before friction;
   - friction deceleration is friction_force * (1 + (tile modifier - 1) *
@@ -41,16 +42,31 @@ local MIN_PLANNING_CLEARANCE = 0.5
 local MIN_CORNER_SPEED = 0.03
 -- Distance kept in hand for the reaction before braking takes effect.
 local REACTION_TILES = 1
+-- Local terrain scan: sample spacing (under a tile, so no crossed tile is
+-- skipped) and the most samples read in one update.
+local SCAN_STEP = 0.5
+local SCAN_SAMPLES = 160
+-- Pieces up to this long only join their neighbours numerically.
+local JOIN_LENGTH = 0.000002
 -- Guard against near-zero friction causing catastrophic cancellation or 0-div.
 local FRICTION_EPS = 1e-12
 
--- Backward-compatible metatable so opts works both as a table (Trajectory rev >= 6)
--- and as a legacy score(segments) callable (Trajectory rev 5).
-local OPTS_MT = {
-  __call = function(self, pieces)
-    return self.score(pieces)
+-- Factorio 2.1 scales braking by the fuel's top speed multiplier squared;
+-- 2.0 does not. An unknown engine gets the weaker 2.0 brakes, which can only
+-- lengthen the predicted stopping distance.
+local fuel_brakes
+local function braking_scales_with_fuel()
+  if fuel_brakes == nil then
+    -- LuaBootstrap is userdata in the engine and a table in the tests.
+    local ok, mods = pcall(function() return script.active_mods end)
+    local base = ok and type(mods) == "table" and mods.base
+    local major, minor
+    if type(base) == "string" then major, minor = base:match("^(%d+)%.(%d+)") end
+    major, minor = tonumber(major), tonumber(minor)
+    fuel_brakes = major ~= nil and (major > 2 or (major == 2 and minor >= 1))
   end
-}
+  return fuel_brakes
+end
 
 local min_tile_friction
 local function tile_friction()
@@ -59,7 +75,7 @@ local function tile_friction()
     min_tile_friction = 1
     for _, tile in pairs(prototypes.tile) do
       local modifier = tile.vehicle_friction_modifier
-      if modifier and modifier < min_tile_friction then min_tile_friction = math.max(0, modifier) end
+      if modifier and modifier < min_tile_friction then min_tile_friction = modifier end
     end
   end
   return min_tile_friction
@@ -87,15 +103,17 @@ local function prototype_data(prototype)
   local consumption = prototype.consumption or 0
   local burner_eff = source and source.effectivity or 1
   local engine_eff = prototype.effectivity or burner_eff
+  local friction = prototype.friction_force or 0
   local valid = braking and weight and rotation and weight > 0 and braking > 0 and rotation > 0
+    and friction >= 0 and terrain >= 0 and 1 + (tile_friction() - 1) * terrain >= 0
   cached = {
     valid = valid,
     brake = braking and weight and weight > 0 and braking / weight * BRAKING_SCALE or 0,
     accel = valid and consumption > 0 and engine_eff > 0 and (consumption * engine_eff / (3600 * weight)) or 0,
     rotation = rotation, tank = prototype.tank_driving == true,
-    friction = prototype.friction_force or 0,
+    friction = friction,
     terrain_modifier = terrain,
-    terrain_friction = valid and math.max(0, 1 + (tile_friction() - 1) * terrain) or 0,
+    terrain_friction = valid and 1 + (tile_friction() - 1) * terrain or 0,
     consumption = consumption, effectivity = burner_eff,
     padding = padding, body = body
   }
@@ -107,6 +125,9 @@ local function terrain_multiplier(constants, tile_mod)
   if tile_mod < 0 then tile_mod = 0 end
   return math.max(0, 1 + (tile_mod - 1) * constants.terrain_modifier)
 end
+
+-- Cache tile modifiers by name: tile.prototype builds a new wrapper per read.
+local tile_modifiers = {}
 
 local function item_multipliers(item, quality)
   local level = quality and quality.level or 0
@@ -168,12 +189,17 @@ local function vehicle_model(vehicle)
   if constants.tank then
     rotation = rotation * math.max(0.75, 0.75 + 0.25 * acceleration * (1 + bonus))
   end
-  local friction_base = math.max(0, constants.friction * math.max(0, vehicle.friction_modifier or 1))
+  -- The engine accepts a negative friction modifier, which then pushes the
+  -- vehicle forwards while it brakes. No stopping distance is safe; leave it
+  -- unmodelled, like a prototype without brakes.
+  local modifier = vehicle.friction_modifier or 1
+  if not (modifier >= 0) then return nil end
+  local friction_base = constants.friction * modifier
   local friction = friction_base * constants.terrain_friction
   local accel = constants.accel * acceleration * (1 + bonus) * top_speed * top_speed
   local v_max = max_speed_for(accel, friction)
   return {
-    brake = constants.brake * top_speed * top_speed,
+    brake = constants.brake * (braking_scales_with_fuel() and top_speed * top_speed or 1),
     accel = accel,
     friction = friction,
     friction_base = friction_base,
@@ -347,23 +373,27 @@ local function travel_time(model, segments)
   local lengths, caps, cusps = {}, {}, {}
   local turn_time = 0
   local turn_rate = TAU * model.rotation * (model.tank and 1 or math.sqrt(MIN_CORNER_SPEED))
+  -- Heading leaving the last piece long enough to have one: numerical
+  -- joining lines (rounding leaves some ~1e-8 long) carry arbitrary headings.
+  local exit_x, exit_y, exit_index
   for index = 1, count do
     local piece = segments[index]
     lengths[index] = piece.length or (piece.radius and piece.radius * math.abs(piece.sweep)) or 0
     local cap = piece.radius and turning_speed(model, piece.radius) or math.huge
     if cap > v_max then cap = v_max end
     caps[index] = cap
-    local following = segments[index + 1]
-    if following and piece.tangent and following.tangent then
-      local x, y = piece.tangent.x, piece.tangent.y
+    if piece.tangent and lengths[index] > JOIN_LENGTH then
+      if exit_index then
+        local angle = math.acos(math.max(-1, math.min(1, exit_x * piece.tangent.x + exit_y * piece.tangent.y)))
+        if angle > .01 then
+          cusps[exit_index] = true
+          turn_time = turn_time + angle / turn_rate
+        end
+      end
+      exit_x, exit_y, exit_index = piece.tangent.x, piece.tangent.y, index
       if piece.radius then
         local c, s = math.cos(piece.sweep), math.sin(piece.sweep)
-        x, y = x * c - y * s, y * c + x * s
-      end
-      local angle = math.acos(math.max(-1, math.min(1, x * following.tangent.x + y * following.tangent.y)))
-      if angle > .01 then
-        cusps[index] = true
-        turn_time = turn_time + angle / turn_rate
+        exit_x, exit_y = exit_x * c - exit_y * s, exit_y * c + exit_x * s
       end
     end
   end
@@ -469,86 +499,22 @@ local function tangent_at(segment, s)
     tangent.y * cosine + tangent.x * sine * sign
 end
 
--- Zero-alloc scalar sampling fallback when Trajectory.sample_scalar is absent.
-local function sample_scalar(plan, s)
-  if Trajectory.sample_scalar then
-    return Trajectory.sample_scalar(plan, s)
-  end
-  local segments = plan.segments
-  local count = #segments
-  if count == 0 then
-    local p = plan.point
-    if p then return p.x, p.y, 0, 0, 0, 0 end
-    return 0, 0, 0, 0, 0, 0
-  end
-  if s < 0 then s = 0 elseif s > plan.total_length then s = plan.total_length end
-  local low, high = 1, count
-  while low < high do
-    local middle = math.floor((low + high) / 2)
-    if segments[middle].end_s < s then low = middle + 1 else high = middle end
-  end
-  local seg = segments[low]
-  local span = seg.end_s - seg.start_s
-  local t = span > 0 and math.max(0, math.min(1, (s - seg.start_s) / span)) or 0
-  local ux, uy = seg.tangent.x, seg.tangent.y
-  if seg.kind == "line" then
-    return seg.a.x + (seg.b.x - seg.a.x) * t, seg.a.y + (seg.b.y - seg.a.y) * t, ux, uy, 0, low
-  end
-  local angle = math.abs(seg.sweep) * t
-  local sign = seg.sweep > 0 and 1 or -1
-  local along = seg.radius * math.sin(angle)
-  local half_sin = math.sin(angle * 0.5)
-  local across = seg.radius * 2 * half_sin * half_sin * sign
-  local px = seg.a.x + ux * along - uy * across
-  local py = seg.a.y + uy * along + ux * across
-  local cosine, sine = math.cos(angle), math.sin(angle)
-  return px, py, ux * cosine - uy * sine * sign, uy * cosine + ux * sine * sign, sign / seg.radius, low
-end
+local sample_scalar, project_frame = Trajectory.sample_scalar, Trajectory.project_frame
 
--- Zero-alloc 7-scalar projection frame fallback when Trajectory.project_frame is absent.
--- Returns: s, offset, signed_offset, tx, ty, curvature, segment_index
-local function project_frame(plan, position, path_index, minimum_s, reference_s)
-  if Trajectory.project_frame then
-    return Trajectory.project_frame(plan, position, path_index, minimum_s, reference_s)
-  end
-  local s, offset, segment_index = Trajectory.project(plan, position, path_index, minimum_s, reference_s)
-  if segment_index == 0 or #plan.segments == 0 then
-    return 0, offset, 0, 0, 0, 0, 0
-  end
-  local seg = plan.segments[segment_index]
-  local span = seg.end_s - seg.start_s
-  local t = span > 0 and math.max(0, math.min(1, (s - seg.start_s) / span)) or 0
-  local ux, uy = seg.tangent.x, seg.tangent.y
-  local px, py, tx, ty, curvature
-  if seg.kind == "line" then
-    px, py = seg.a.x + (seg.b.x - seg.a.x) * t, seg.a.y + (seg.b.y - seg.a.y) * t
-    tx, ty, curvature = ux, uy, 0
-  else
-    local angle = math.abs(seg.sweep) * t
-    local sign = seg.sweep > 0 and 1 or -1
-    local along = seg.radius * math.sin(angle)
-    local half_sin = math.sin(angle * 0.5)
-    local across = seg.radius * 2 * half_sin * half_sin * sign
-    px = seg.a.x + ux * along - uy * across
-    py = seg.a.y + uy * along + ux * across
-    local cosine, sine = math.cos(angle), math.sin(angle)
-    tx, ty = ux * cosine - uy * sine * sign, uy * cosine + ux * sine * sign
-    curvature = sign / seg.radius
-  end
-  local signed_offset = tx * (position.y - py) - ty * (position.x - px)
-  return s, offset, signed_offset, tx, ty, curvature, segment_index
-end
-
--- Safe tile vehicle_friction_modifier lookup. Falls back to `fallback` (global
--- minimum) if surface/tile/modifier is unavailable, invalid, or unloaded.
+-- A tile's vehicle_friction_modifier, or `fallback` (the global minimum) if
+-- the tile is unavailable. Reading tile.prototype builds a wrapper, so the
+-- immutable modifier is cached by tile name.
 local function sample_tile_modifier(surface, x, y, fallback)
   local tile = surface.get_tile(math.floor(x), math.floor(y))
   if not tile or tile.valid == false then return fallback end
-  local proto = tile.prototype
-  local modifier = proto and proto.vehicle_friction_modifier
-  if modifier == nil then modifier = tile.vehicle_friction_modifier end
-  if type(modifier) ~= "number" then return fallback end
-  if modifier < 0 then return 0 end
+  local name = tile.name
+  local modifier = name and tile_modifiers[name]
+  if modifier == nil then
+    local proto = tile.prototype
+    modifier = proto and proto.vehicle_friction_modifier
+    if type(modifier) ~= "number" then modifier = fallback end
+    if name then tile_modifiers[name] = modifier end
+  end
   return modifier
 end
 
@@ -589,47 +555,39 @@ local function route_model_for(vehicle, path, model)
   }
 end
 
--- Conservative minimum tile friction modifier over [s, s + horizon], plus
--- the vehicle's current tile. Zero allocations, no cross-tick cache.
+-- Minimum tile friction modifier under the vehicle and along the reference
+-- from s towards s_end. Samples at most SCAN_STEP apart visit every tile the
+-- centre line crosses, and the two side tiles of a diagonal step cover a
+-- crossing near a tile corner. Stops early at the global minimum, and after
+-- SCAN_SAMPLES samples: it returns how far it covered, and the caller treats
+-- everything beyond with the global minimum. No allocations or tick caches.
 local function horizon_tile_modifier(surface, geometry, position, s, s_end, fallback)
-  local tx0, ty0 = math.floor(position.x), math.floor(position.y)
-  local min_mod = sample_tile_modifier(surface, tx0, ty0, fallback)
-  if min_mod <= 0 then return 0 end
-  local last_tx, last_ty = tx0, ty0
-  local function check(x, y)
-    local tx, ty = math.floor(x), math.floor(y)
-    if tx ~= last_tx or ty ~= last_ty then
-      last_tx, last_ty = tx, ty
+  local last_x, last_y = math.floor(position.x), math.floor(position.y)
+  local min_mod = sample_tile_modifier(surface, last_x, last_y, fallback)
+  if min_mod <= fallback or s_end <= s then return min_mod, s_end end
+  local samples = math.ceil((s_end - s) / SCAN_STEP)
+  if samples > SCAN_SAMPLES then
+    samples = SCAN_SAMPLES
+    s_end = s + SCAN_SAMPLES * SCAN_STEP
+  end
+  local stride = (s_end - s) / samples
+  for i = 0, samples do
+    local px, py = sample_scalar(geometry, s + i * stride)
+    local tx, ty = math.floor(px), math.floor(py)
+    if tx ~= last_x or ty ~= last_y then
       local m = sample_tile_modifier(surface, tx, ty, fallback)
-      if m < min_mod then min_mod = m end
+      if tx ~= last_x and ty ~= last_y then
+        m = math.min(m, sample_tile_modifier(surface, tx, last_y, fallback),
+          sample_tile_modifier(surface, last_x, ty, fallback))
+      end
+      if m < min_mod then
+        min_mod = m
+        if min_mod <= fallback then return min_mod, s_end end
+      end
+      last_x, last_y = tx, ty
     end
   end
-  local px, py = sample_scalar(geometry, s)
-  check(px, py)
-  if min_mod <= 0 or s_end <= s then return min_mod end
-  -- Dense 1-tile stride for the first 32 tiles, adaptive <= 64 samples beyond.
-  local dense_end = math.min(s_end, s + 32)
-  local cursor = s + 1
-  while cursor < dense_end do
-    px, py = sample_scalar(geometry, cursor)
-    check(px, py)
-    if min_mod <= 0 then return 0 end
-    cursor = cursor + 1
-  end
-  px, py = sample_scalar(geometry, dense_end)
-  check(px, py)
-  if min_mod <= 0 then return 0 end
-  if s_end > dense_end then
-    local span = s_end - dense_end
-    local steps = math.min(64, math.max(1, math.ceil(span)))
-    local stride = span / steps
-    for i = 1, steps do
-      px, py = sample_scalar(geometry, dense_end + i * stride)
-      check(px, py)
-      if min_mod <= 0 then return 0 end
-    end
-  end
-  return min_mod
+  return min_mod, s_end
 end
 
 -- Backward braking pass over [s + step + REACTION_TILES, s_end] using the
@@ -768,6 +726,43 @@ local function same_route(a, b)
   return true
 end
 
+-- The scalar inputs a model-dependent build used. Saved with a committed
+-- reference, they let a reloaded or joining peer rebuild exactly the same
+-- curve without serializing a long segment list.
+local ROUTE_MODEL_FIELDS = {"v_max", "r_crit", "brake", "accel", "friction", "rotation", "tank",
+  "radius_safety", "min_corner_speed"}
+local function same_route_model(a, b)
+  if a == b then return true end
+  if not (a and b) then return false end
+  for _, key in ipairs(ROUTE_MODEL_FIELDS) do
+    if a[key] ~= b[key] then return false end
+  end
+  return true
+end
+
+local function build_options(route_model)
+  return {
+    target_radius = route_model.r_crit,
+    v_max = route_model.v_max,
+    model = route_model,
+    score = function(pieces) return travel_time(route_model, pieces) end
+  }
+end
+
+-- Geometry rebuilt from a reference's saved inputs, once per script VM. Only
+-- a cache: every peer derives the same curve from the same saved values.
+local reference_geometries = setmetatable({}, {__mode = "k"})
+local function reference_geometry(reference, path)
+  if reference.geometry then return reference.geometry end
+  local geometry = reference_geometries[reference]
+  if not geometry then
+    geometry = Trajectory.build(path, reference.clearance, nil,
+      reference.route_model and build_options(reference.route_model) or nil)
+    reference_geometries[reference] = geometry
+  end
+  return geometry
+end
+
 local function profile(path, vehicle, clearance, context, owner)
   if owner and owner.path ~= path then owner = nil end
   local reference = owner and owner.vehicle_reference
@@ -783,56 +778,52 @@ local function profile(path, vehicle, clearance, context, owner)
       and cached.model.brake == model.brake and cached.model.accel == model.accel then
     return cached
   end
-  local available, tracking, geometry, geometry_clearance
+  local available, tracking, geometry, geometry_clearance, route_model, source
   -- A committed reference is saved with its goal, so GC, reloads and joining
   -- peers cannot choose another curve. Live fuel/power still replans speeds.
   local committed = reference and reference.revision == Trajectory.REVISION
     and reference.vehicle == vehicle.name and reference.padding == model.shape.padding
     and reference.request_clearance == clearance and same_route(reference.path, path)
-  if same_shape and (not owner or committed
-      or (cached.model.brake == model.brake and cached.model.rotation == model.rotation
-        and cached.model.accel == model.accel)) then
+    and (reference.geometry ~= nil or reference.route_model ~= nil)
+  -- Before a commit, an owned route's curve depends on live fuel, friction
+  -- and tiles. Reuse it only while a cold build would use the same inputs.
+  local reusable = same_shape and (not owner or committed or cached.route_model == nil
+    or same_route_model(cached.route_model, route_model_for(vehicle, path, model)))
+  if reusable then
     available, tracking, geometry = cached.available, cached.tracking_reserve, cached.geometry
-    geometry_clearance = cached.geometry_clearance
+    geometry_clearance, route_model, source = cached.geometry_clearance, cached.route_model, cached.source
   else
     -- A rotated rectangle can extend farther sideways than the box supplied to
     -- the pathfinder. Reserve that difference, then some space for tracking.
     available = math.max(0, (clearance or 0) - model.shape.padding)
     tracking = math.min(0.4, available * 0.25)
     geometry_clearance = available - tracking
-    local route_model
     if committed and reference.clearance <= geometry_clearance then
-      geometry, geometry_clearance = reference.geometry, reference.clearance
+      geometry, geometry_clearance = reference_geometry(reference, path), reference.clearance
+      route_model, source = reference.route_model, reference
     else
       -- Model-dependent selection needs a serializable owner. Unowned/large
       -- helper routes keep purely geometric construction, independent of caches.
-      local opts
-      if owner and #path <= 1024 then
-        route_model = route_model_for(vehicle, path, model)
-        opts = setmetatable({
-          target_radius = route_model.r_crit,
-          v_max = route_model.v_max,
-          model = route_model,
-          score = function(pieces) return travel_time(route_model, pieces) end
-        }, OPTS_MT)
-      end
-      geometry = Trajectory.build(path, geometry_clearance, nil, opts)
+      if owner and #path <= 1024 then route_model = route_model_for(vehicle, path, model) end
+      geometry = Trajectory.build(path, geometry_clearance, nil, route_model and build_options(route_model) or nil)
     end
     -- Changing a margin on this same raw path cannot invalidate a reference
     -- already certified with less allowance. Keep it if the new route ranks
     -- worse; no second build or wider safety assumptions are needed.
-    if reference and reference.revision == Trajectory.REVISION and reference.vehicle == vehicle.name
-        and reference.padding == model.shape.padding and reference.clearance <= geometry_clearance
-        and #geometry.segments <= 128 and same_route(reference.path, path) then
+    if source ~= reference and reference and reference.geometry and reference.revision == Trajectory.REVISION
+        and reference.vehicle == vehicle.name and reference.padding == model.shape.padding
+        and reference.clearance <= geometry_clearance and #geometry.segments <= 128
+        and same_route(reference.path, path) then
       local rank_model = route_model or route_model_for(vehicle, path, model)
       if travel_time(rank_model, reference.geometry.segments) <= travel_time(rank_model, geometry.segments) then
         geometry, geometry_clearance = reference.geometry, reference.clearance
+        route_model, source = reference.route_model, reference
       end
     end
   end
   local segments, count = geometry.segments, #geometry.segments
   local limits = {}
-  local cusps
+  local cusps, reversals
   limits[count + 1] = 0
   for index = count, 1, -1 do
     local segment = segments[index]
@@ -851,10 +842,15 @@ local function profile(path, vehicle, clearance, context, owner)
         local _, outgoing = Trajectory.sample(geometry, segment.end_s + 0.000001)
         ix, iy, ox, oy = incoming.x, incoming.y, outgoing.x, outgoing.y
       end
-      if heading_change(ix, iy, ox, oy) > 0.01 then
+      local change = heading_change(ix, iy, ox, oy)
+      if change > 0.01 then
         limits[index + 1] = math.min(limits[index + 1], MIN_CORNER_SPEED)
         cusps = cusps or {}
         cusps[index] = true
+        if change > math.pi * 0.5 then
+          reversals = reversals or {}
+          reversals[index] = true
+        end
       end
     end
     local exit = limits[index + 1]
@@ -869,9 +865,9 @@ local function profile(path, vehicle, clearance, context, owner)
     end
   end
   cached = {vehicle = vehicle.name, clearance = clearance,
-    reference = reference, owned = owner ~= nil,
+    reference = reference, owned = owner ~= nil, route_model = route_model, source = source,
     geometry_clearance = geometry_clearance,
-    model = model, limits = limits, cusps = cusps, available = available, tracking_reserve = tracking,
+    model = model, limits = limits, cusps = cusps, reversals = reversals, available = available, tracking_reserve = tracking,
     geometry = geometry, smooth = available > 0,
     corridor = available > 0 and available or MIN_PLANNING_CLEARANCE,
     tracking = available > 0 and tracking or MIN_PLANNING_CLEARANCE}
@@ -882,14 +878,23 @@ end
 local function commit_reference(owner, path, plan)
   if plan.committed or not owner or owner.path ~= path then return end
   local old = owner.vehicle_reference
-  if #path <= 1024 and #plan.geometry.segments <= 128 then
-    if not old or old.path ~= path or old.geometry ~= plan.geometry or old.request_clearance ~= plan.clearance
-        or old.revision ~= Trajectory.REVISION or old.padding ~= plan.model.shape.padding or old.vehicle ~= plan.vehicle then
-      owner.vehicle_reference = {path = path, geometry = plan.geometry, clearance = plan.geometry_clearance,
-        request_clearance = plan.clearance, padding = plan.model.shape.padding,
-        vehicle = plan.vehicle, revision = Trajectory.REVISION}
+  local storable = #plan.geometry.segments <= 128
+  if #path > 1024 or not (storable or plan.route_model) then
+    -- Purely geometric construction: every peer builds the same curve.
+    owner.vehicle_reference = nil
+  elseif not (old and plan.source == old and old.request_clearance == plan.clearance) then
+    local saved
+    if plan.route_model then
+      saved = {}
+      for _, key in ipairs(ROUTE_MODEL_FIELDS) do saved[key] = plan.route_model[key] end
     end
-  else owner.vehicle_reference = nil end
+    local reference = {path = path, geometry = storable and plan.geometry or nil, route_model = saved,
+      clearance = plan.geometry_clearance, request_clearance = plan.clearance,
+      padding = plan.model.shape.padding, vehicle = plan.vehicle, revision = Trajectory.REVISION}
+    reference_geometries[reference] = plan.geometry
+    owner.vehicle_reference = reference
+    plan.source, plan.route_model = reference, saved
+  end
   plan.reference = owner.vehicle_reference
   plan.committed = true
 end
@@ -901,8 +906,11 @@ end
 ---@param index integer current waypoint
 ---@param clearance? number
 ---@param step number distance travelled before the next update
+---@param interval_step? number distance travelled over a full update interval, when `step` is
+--- shorter because the vehicle is controlled every tick; context.interval_limit then gives
+--- the limit for leaving per-tick control
 ---@return number?
-function VehicleSpeed.control(vehicle, path, index, clearance, step, state, context)
+function VehicleSpeed.control(vehicle, path, index, clearance, step, state, context, interval_step)
   if not path or #path == 0 then return nil end
   local owner = state and state.goals and state.goals[1]
   local plan = profile(path, vehicle, clearance, context, owner)
@@ -953,56 +961,54 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
     and distance <= math.max(2, step + REACTION_TILES + 1)
   if precise_corner then step = math.min(step, abs_speed) end
 
-  -- Horizon-bounded local terrain friction pass. Uses conservative minimum
-  -- friction across [s, s + horizon]; falls back cleanly to global-min profile
-  -- when surface.get_tile is unavailable or friction matches global min.
+  -- The profile assumes the most slippery tile anywhere. Real tiles can only
+  -- grip better, so a local pass may raise the limit. It matters only while
+  -- the vehicle is near that conservative limit: below its coasting band the
+  -- pedal is the same either way, and no tile is read.
   local model = plan.model
   local f_horizon = model.friction
-  local limit
+  local limit = speed_before(model, cap, distance - step - REACTION_TILES)
+  local turn_cap = segment and segment.radius and turning_speed(model, segment.radius) or math.huge
+  if turn_cap < limit then limit = turn_cap end
   local surface = vehicle.surface
-  if segment and model.friction_base > FRICTION_EPS
+  -- Friction cannot raise the current arc's turning ceiling either.
+  if segment and model.friction_base > FRICTION_EPS and limit < turn_cap
+      and abs_speed >= coast_speed_for(model, limit, f_horizon)
       and surface and surface.valid ~= false and surface.get_tile then
     local global_min = tile_friction()
-    local mod_here = sample_tile_modifier(surface, position.x, position.y, global_min)
-    local f_here = model.friction_base * terrain_multiplier(model.shape, mod_here)
-    local local_v_max = max_speed_for(model.accel, f_here)
-    local v_probe = math.max(abs_speed, local_v_max < math.huge and math.min(local_v_max, 2.0) or 1.5)
-    local d_stop_probe = math.max(
-      stopping_distance_raw(model.brake, f_here, v_probe),
-      stopping_distance_raw(model.brake, model.friction, abs_speed)
-    )
-    local horizon = d_stop_probe + step + REACTION_TILES + 2
-    local s_end = math.min(geometry.total_length, s + horizon)
-    local min_mod = horizon_tile_modifier(surface, geometry, position, s, s_end, global_min)
-    f_horizon = model.friction_base * terrain_multiplier(model.shape, min_mod)
-    -- If local tiles are slipperier than global_min (e.g. modded/injected ice),
-    -- extend the scan once to cover the longer stopping distance.
-    if f_horizon < model.friction - FRICTION_EPS and s_end < geometry.total_length then
-      local extended_stop = stopping_distance_raw(model.brake, f_horizon, v_probe)
-      local s_ext = math.min(geometry.total_length, s + extended_stop + step + REACTION_TILES + 2)
-      if s_ext > s_end then
-        local ext_mod = horizon_tile_modifier(surface, geometry, position, s_end, s_ext, global_min)
-        if ext_mod < min_mod then
-          min_mod = ext_mod
-          f_horizon = model.friction_base * terrain_multiplier(model.shape, min_mod)
-        end
-        s_end = s_ext
-      end
+    -- Covering the current stopping distance suffices: the pass hands over
+    -- to the conservative profile where it ends.
+    local horizon = stopping_distance_raw(model.brake, model.friction, abs_speed * 1.1 + 0.05)
+      + step + REACTION_TILES + 2
+    local min_mod, s_end = horizon_tile_modifier(surface, geometry, position, s,
+      math.min(geometry.total_length, s + horizon), global_min)
+    local f_local = model.friction_base * terrain_multiplier(model.shape, min_mod)
+    if f_local > model.friction + FRICTION_EPS then
+      f_horizon = f_local
+      limit = math.max(limit, horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_end))
     end
-    if math.abs(f_horizon - model.friction) > FRICTION_EPS then
-      limit = horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_end)
-    end
-  end
-  if not limit then
-    limit = speed_before(model, cap, distance - step - REACTION_TILES)
-    if segment and segment.radius then limit = math.min(limit, turning_speed(model, segment.radius)) end
   end
 
   local lookahead = math.max(0.8, abs_speed * 6, offset * 2)
   if segment and segment.radius and offset <= plan.tracking then
     lookahead = math.min(lookahead, math.max(0.8, segment.radius * 0.6))
   end
-  local target_x, target_y, _, _, curvature = sample_scalar(geometry, s + lookahead)
+  local target_s = s + lookahead
+  if plan.cusps and plan.smooth then
+    -- Past an exact reversal the next leg runs back over this one: s +
+    -- lookahead lies beside the vehicle and gives no direction. Aim as far
+    -- beyond the cusp as the cusp is ahead, plus the lookahead, so the
+    -- target sits behind the vehicle and it brakes and reverses.
+    local index = math.max(1, segment_index)
+    while index < #geometry.segments and geometry.segments[index].end_s < target_s do
+      if plan.cusps[index] and plan.reversals and plan.reversals[index] then
+        target_s = 2 * geometry.segments[index].end_s - s + lookahead
+        break
+      end
+      index = index + 1
+    end
+  end
+  local target_x, target_y, _, _, curvature = sample_scalar(geometry, target_s)
   local target_pos
   if plan.smooth then
     if context and context.vehicle == vehicle then
@@ -1038,10 +1044,12 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
     context.curvature_ff = 0.5 * (curvature_now + curvature_ahead)
     context.omega_rad = TAU * model.rotation * (model.tank and 1 or math.sqrt(abs_speed))
     context.horizon_friction = f_horizon
+    context.corridor = plan.corridor
   end
 
   if room <= 0 then
     if context and context.vehicle == vehicle then
+      context.interval_limit = MIN_CORNER_SPEED
       context.coast_speed = coast_speed_for(model, MIN_CORNER_SPEED, f_horizon)
       if state then context.braking_floor = MIN_CORNER_SPEED end
     end
@@ -1090,6 +1098,14 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
 
   if context and context.vehicle == vehicle then
     context.coast_speed = coast_speed_for(model, limit, f_horizon)
+    local interval_limit = limit
+    if interval_step and interval_step > step then
+      -- The conservative profile over a whole interval: safe to stop
+      -- controlling every tick only below it.
+      interval_limit = math.min(limit, heading_cap, seg_turn,
+        speed_before(model, cap, distance - interval_step - REACTION_TILES))
+    end
+    context.interval_limit = interval_limit
     if state then
       -- While riding a falling braking ramp towards a corner or stop, 1 tick of
       -- native braking should press the real brake pedal rather than clamping
@@ -1111,6 +1127,41 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
   return limit, plan.smooth and target_pos or nil,
     offset > plan.tracking or curvature ~= 0 or curvature_now ~= 0 or (segment and segment.radius ~= nil)
       or precise_corner, reached
+end
+
+-- Path legs checked behind the destination when braking in a straight line.
+local STOP_CHECK_LEGS = 128
+
+-- True when braking along the current heading for `distance` keeps the
+-- vehicle within the corridor of the path's final legs (or no farther out
+-- than it already is). Needs a context filled in by VehicleSpeed.control.
+function VehicleSpeed.straight_stop_fits(vehicle, path, distance, context)
+  local corridor = context and context.vehicle == vehicle and context.corridor
+  if not corridor or distance <= 0 or #path < 2 then return true end
+  local position = vehicle.position
+  local radians = vehicle.orientation * TAU
+  local sign = (vehicle.speed or 0) >= 0 and 1 or -1
+  local dx, dy = math.sin(radians) * sign, -math.cos(radians) * sign
+  local reach = distance + corridor + 1
+  local function offset(px, py)
+    local best, length = math.huge, 0
+    for index = #path, math.max(2, #path - STOP_CHECK_LEGS + 1), -1 do
+      local a, b = path[index - 1].position, path[index].position
+      local ex, ey = b.x - a.x, b.y - a.y
+      local length_sq = ex * ex + ey * ey
+      local t = length_sq > 0 and math.max(0, math.min(1, ((px - a.x) * ex + (py - a.y) * ey) / length_sq)) or 0
+      local ox, oy = px - a.x - t * ex, py - a.y - t * ey
+      best = math.min(best, ox * ox + oy * oy)
+      length = length + math.sqrt(length_sq)
+      if length > 3 * reach then break end
+    end
+    return math.sqrt(best)
+  end
+  local allowed = math.max(corridor, offset(position.x, position.y))
+  for _, share in ipairs({0.25, 0.5, 0.75, 1}) do
+    if offset(position.x + dx * distance * share, position.y + dy * distance * share) > allowed then return false end
+  end
+  return true
 end
 
 function VehicleSpeed.limit(vehicle, path, index, clearance, step, context)

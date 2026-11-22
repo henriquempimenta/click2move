@@ -282,8 +282,13 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   if was_pending ~= data.waypoint_scan_pending then PlayerData.notify_changed() end
   if pending then PlayerData.stop_input(vehicle, data); return false end
   local speed_context = VehicleSpeed.create_context(vehicle)
+  -- While approaching a corner the scheduler runs this handler every tick, so
+  -- the limit needs one tick of travel. Per-tick control ends only once the
+  -- vehicle is also inside the limit for a whole update interval.
+  local step_ticks = data.corner_approach and 1 or config.update_interval
   local speed_limit, curve_target, on_curve, reached = VehicleSpeed.control(vehicle, goal.path,
-    data.current_waypoint, goal.path_clearance, speed * config.update_interval, data, speed_context)
+    data.current_waypoint, goal.path_clearance, speed * step_ticks, data, speed_context,
+    speed * config.update_interval)
   if (config.debug_curve or config.debug_bezier or config.debug_margins) and goal.rendering
       and goal.vehicle_reference and goal.rendering.curve_reference ~= goal.vehicle_reference.geometry then
     Rendering.render_goal(player_index, data, goal, 1)
@@ -307,7 +312,8 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
     local dx = goal.position.x - vehicle.position.x
     local dy = goal.position.y - vehicle.position.y
     local dist_sq = dx * dx + dy * dy
-    local d_stop = speed_limit and VehicleSpeed.stopping_distance(vehicle, speed, speed_context) or nil
+    local d_stop = speed_limit and not VehicleBraking.drifts(vehicle)
+      and VehicleSpeed.stopping_distance(vehicle, speed, speed_context) or nil
     local should_latch = false
     if d_stop then
       -- Unified physics-based arrival braking for modeled cars & tanks: latch
@@ -345,7 +351,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
         end
       end
     else
-      -- Unmodeled vehicles (e.g. Hovercrafts): keep the conservative lookahead.
+      -- Unmodelled and drifting vehicles (Hovercrafts): keep the conservative lookahead.
       -- After stopping outside the destination radius, approach farther inside
       -- before braking again so quantized drift cannot trap the vehicle at the edge.
       local braking_distance = config.vehicle_proximity_threshold * 0.5 + speed * VEHICLE_BRAKING_LOOKAHEAD
@@ -353,6 +359,13 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
         braking_distance = math.max(config.vehicle_proximity_threshold, braking_distance)
       end
       should_latch = dist_sq <= braking_distance ^ 2
+    end
+    -- Latched braking holds the wheel straight. If the heading would carry
+    -- the vehicle out of the corridor before it stops, keep steering while
+    -- the speed limit brakes it, and latch once aligned or nearly stopped.
+    if should_latch and d_stop and speed > 0.02
+        and not VehicleSpeed.straight_stop_fits(vehicle, goal.path, d_stop, speed_context) then
+      should_latch = false
     end
     if should_latch then
       Navigation.reset_waypoint_motion(data)
@@ -421,8 +434,9 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   -- a binding limit, or braking.
   local overshooting = on_curve or (riding.direction ~= defines.riding.direction.straight
       and VehicleSpeed.steering_overshoots(vehicle, target_pos, config.update_interval, speed_context))
-    or (accelerating and speed_limit ~= nil and speed_limit - speed
+    or (accelerating and speed_limit ~= nil and (speed_context.interval_limit or speed_limit) - speed
       < (data.vehicle_acceleration or DEFAULT_VEHICLE_ACCELERATION) * (config.update_interval + 1))
+    or (speed_context.interval_limit ~= nil and speed > speed_context.interval_limit)
     or (riding.acceleration == defines.riding.acceleration.nothing and speed_limit ~= nil)
     or (riding.acceleration == defines.riding.acceleration.braking
       and VehicleSpeed.braking_overshoots(vehicle, speed_limit, config.update_interval + 1, speed_context))

@@ -86,7 +86,8 @@ function Fake.vm(state)
     on_nth_tick = function(interval, handler) runtime.nth[interval] = handler end,
     on_init = function(handler) runtime.init = handler end,
     on_load = function(handler) runtime.load = handler end,
-    on_configuration_changed = function(handler) runtime.migrate = handler end
+    on_configuration_changed = function(handler) runtime.migrate = handler end,
+    active_mods = state.active_mods or {base = "2.1.0"}
   }
   local function draw(spec)
     local object = {valid = true, spec = spec, color = spec.color, text = spec.text}

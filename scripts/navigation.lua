@@ -51,7 +51,12 @@ function Navigation.get_vehicle_riding_state(vehicle, target_pos, speed_limit, p
       local heading_rad = vehicle.orientation * TAU
       local hx, hy = math.sin(heading_rad), -math.cos(heading_rad)
       local dot = hx * tx + hy * ty
-      if dot > 0 then
+      -- At a reversal cusp the projected tangent can still point along the
+      -- leg just driven while the target lies back along the next one. Then
+      -- steer for the target, which brakes and reverses.
+      local to_x, to_y = target_pos.x - vehicle.position.x, target_pos.y - vehicle.position.y
+      local to_length = math.sqrt(to_x * to_x + to_y * to_y)
+      if dot > 0 and (to_length < 1e-6 or to_x * tx + to_y * ty >= 0.5 * to_length) then
         local cross = hx * ty - hy * tx
         local e_theta = atan2(cross, dot)
         local omega = tracking.omega_rad
