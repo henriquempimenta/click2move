@@ -19,6 +19,8 @@ local Movement = {}
 -- Start braking with half a second of travel in hand. Keep control until both
 -- native speed and scripted movement have settled; hovercrafts can drift at speed 0.
 local VEHICLE_BRAKING_LOOKAHEAD = 30
+-- Allow ten seconds to brake and observe a stop (New drift alone observes two).
+local VEHICLE_REPATH_STOP_TIMEOUT = 600
 -- The native autopilot completes a destination once the spider is under two
 -- tiles from it, measured after that tick's movement, for any speed or spider
 -- size. tests/engine/spiders.lua checks every native arrival against this.
@@ -59,24 +61,7 @@ local function update_corner_approach(data, entity, path, step, overshooting)
 end
 
 local function brake_at_goal(data, vehicle, goal, config)
-  local arrival = data.vehicle_arrival
-  local speed = vehicle.speed
-  local speed_tolerance, position_tolerance, stationary_ticks = VehicleBraking.apply(vehicle, arrival.speed)
-  arrival.speed = speed
-
-  local elapsed = game.tick - arrival.tick
-  if math.abs(vehicle.speed) <= speed_tolerance
-      and Util.distance_sq(vehicle.position, arrival.position) < position_tolerance ^ 2 then
-    arrival.stationary_ticks = arrival.stationary_ticks + elapsed
-  else
-    arrival.stationary_ticks = 0
-    -- Keep a fixed anchor during the observation window, so slow continuous
-    -- drift cannot look stationary just because each individual step is small.
-    arrival.position = {x = vehicle.position.x, y = vehicle.position.y}
-  end
-  arrival.tick = game.tick
-
-  if arrival.stationary_ticks < stationary_ticks then return false end
+  if not VehicleBraking.settle(vehicle, data.vehicle_arrival) then return false end
   if Util.distance_sq(vehicle.position, goal.position) <= config.vehicle_proximity_threshold ^ 2 then
     return true
   end
@@ -206,18 +191,25 @@ function Movement.handle_straight_line(player_index, data, player, request_paths
   return false, changed_gui  -- Continue
 end
 
-local function brake_and_repath(player_index, data, vehicle)
-  local tolerance = VehicleBraking.apply(vehicle)
-  if math.abs(vehicle.speed) > tolerance then
-    if data.stuck_state ~= "repathing" then
-      data.stuck_state = "repathing"
-      PlayerData.notify_changed()
-    end
-  else
+local function brake_and_repath(player_index, data, player, vehicle)
+  local stop = data.vehicle_repath_stop
+  if not stop then
+    stop = VehicleBraking.begin_settle(vehicle)
+    stop.started_tick = game.tick
+    data.vehicle_repath_stop = stop
+    data.stuck_state = "repathing"
+    PlayerData.notify_changed()
+  end
+
+  if VehicleBraking.settle(vehicle, stop) then
     -- The new corridor starts at the pose where braking actually stops us.
     PlayerData.reset_movement_state(data, true)
     Pathfinding.invalidate_goal(player_index)
     Pathfinding.request_paths_for_player(player_index)
+  elseif game.tick - stop.started_tick >= VEHICLE_REPATH_STOP_TIMEOUT then
+    -- Dropping just the first goal would immediately route its successor from
+    -- the moving pose. Cancel the queue and leave the last brake input intact.
+    GUI.cancel_movement(player, "vehicle did not settle for repath", true)
   end
   return false
 end
@@ -252,7 +244,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   local config = Config.get(player_index)
   local goal = data.goals[1]
   if not goal then return true end
-  if data.stuck_state == "repathing" then return brake_and_repath(player_index, data, vehicle) end
+  if data.stuck_state == "repathing" then return brake_and_repath(player_index, data, player, vehicle) end
 
   -- Arrival bypasses stuck recovery: braking and sideways drift are not a jam.
   if data.vehicle_arrival then
@@ -307,7 +299,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   local speed_limit, curve_target, on_curve, reached, repath = VehicleSpeed.control(vehicle, goal.path,
     data.current_waypoint, goal.path_clearance, speed * step_ticks, data, speed_context,
     speed * config.update_interval, previous_waypoint)
-  if repath then return brake_and_repath(player_index, data, vehicle) end
+  if repath then return brake_and_repath(player_index, data, player, vehicle) end
   if (config.debug_curve or config.debug_bezier or config.debug_margins) and goal.rendering
       and goal.rendering.curve_reference ~= goal.vehicle_reference then
     Rendering.render_goal(player_index, data, goal, 1)
@@ -388,11 +380,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
     end
     if should_latch then
       Navigation.reset_waypoint_motion(data)
-      data.vehicle_arrival = {
-        position = {x = vehicle.position.x, y = vehicle.position.y},
-        tick = game.tick,
-        stationary_ticks = 0
-      }
+      data.vehicle_arrival = VehicleBraking.begin_settle(vehicle)
       PlayerData.notify_changed()
       return brake_at_goal(data, vehicle, goal, config)
     end

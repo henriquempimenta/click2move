@@ -287,7 +287,7 @@ on_tick = function(event, continuous_only)
       stop_movement, gui_update_from_handler = Movement.handle_straight_line(player_index, data, player,
         Pathfinding.request_paths_for_player)
       changed = changed or gui_update_from_handler
-    elseif data.vehicle_arrival then
+    elseif data.vehicle_arrival or data.stuck_state == "repathing" then
       stop_movement = Movement.handle_vehicle(player_index, data, player, entity_to_move)
     else
       local goal = data.goals and data.goals[1]

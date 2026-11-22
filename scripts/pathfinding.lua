@@ -202,7 +202,10 @@ function Pathfinding.request_paths_for_player(player_index, force)
     local goal = data.goals[index]
     if goal.retry_at and game.tick >= goal.retry_at then goal.retry_at = nil end
     if goal.retry_at then schedule_retry(player_index, data, goal.retry_at) end
-    if not goal.path and not goal.path_id and not goal.retry_at then
+    -- Configuration migration can invalidate the old path while braking.
+    -- Do not replace it until recovery has observed a settled starting pose.
+    if not goal.path and not goal.path_id and not goal.retry_at
+        and not (index == 1 and data.stuck_state == "repathing") then
       if entity.type == "spider-vehicle" then
         goal.path = {{position = goal.position}}
         changed = true

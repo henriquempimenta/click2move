@@ -1,4 +1,13 @@
+local Util = require("scripts/util")
+
 local VehicleBraking = {}
+
+---@class VehicleStopState
+---@field position MapPosition fixed anchor for the current stationary window
+---@field tick uint32
+---@field stationary_ticks uint32
+---@field speed? number
+---@field started_tick? uint32 used to bound repath recovery
 
 local hovercrafts = {
   ["hovercraft"] = true,
@@ -42,6 +51,37 @@ function VehicleBraking.apply(vehicle, previous_speed)
   end
   vehicle.riding_state = {direction = defines.riding.direction.straight, acceleration = acceleration}
   return speed_tolerance, position_tolerance, stationary_ticks
+end
+
+---@param vehicle LuaEntity
+---@return VehicleStopState
+function VehicleBraking.begin_settle(vehicle)
+  local position = vehicle.position
+  return {position = {x = position.x, y = position.y}, tick = game.tick, stationary_ticks = 0}
+end
+
+-- Apply straight braking and wait for both native speed and scripted motion.
+-- The caller keeps the observation in storage across updates and save/load.
+---@param vehicle LuaEntity
+---@param state VehicleStopState
+---@return boolean settled
+function VehicleBraking.settle(vehicle, state)
+  local speed = vehicle.speed
+  local speed_tolerance, position_tolerance, stationary_ticks = VehicleBraking.apply(vehicle, state.speed)
+  state.speed = speed
+
+  local position = vehicle.position
+  if math.abs(vehicle.speed) <= speed_tolerance
+      and Util.distance_sq(position, state.position) < position_tolerance ^ 2 then
+    state.stationary_ticks = state.stationary_ticks + (game.tick - state.tick)
+  else
+    state.stationary_ticks = 0
+    -- Keep a fixed anchor during the observation window so that slow,
+    -- continuous drift cannot look stationary just because each step is small.
+    state.position = {x = position.x, y = position.y}
+  end
+  state.tick = game.tick
+  return state.stationary_ticks >= stationary_ticks
 end
 
 return VehicleBraking

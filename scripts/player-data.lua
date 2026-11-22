@@ -39,7 +39,8 @@ local PlayerData = {}
 ---@field vehicle_acceleration? number fastest acceleration seen on this route, tiles per tick per tick
 ---@field vehicle_last_position? MapPosition
 ---@field vehicle_moved_tick? uint32
----@field vehicle_arrival? {position: MapPosition, tick: uint32, stationary_ticks: uint32, speed: number?}
+---@field vehicle_arrival? VehicleStopState
+---@field vehicle_repath_stop? VehicleStopState
 ---@field closest_dist_to_goal number   -- Best progress made so far
 ---@field no_progress_ticks uint32      -- Actual game ticks without progress
 ---@field last_progress_tick? uint32
@@ -129,6 +130,7 @@ function PlayerData.reset_movement_state(data, preserve_mode)
   data.stuck_counter = 0
   data.last_position = nil
   data.vehicle_arrival = nil
+  data.vehicle_repath_stop = nil
   data.vehicle_reapproach = nil
   data.vehicle_speed_sample = nil
   data.vehicle_trajectory = nil

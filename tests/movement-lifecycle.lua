@@ -843,34 +843,116 @@ test("legacy anchors without curve geometry recover from the current raw leg", f
   end
 end)
 
-test("an invalid revision upgrade brakes straight and repaths from the stopped pose", function()
-  for _, bad_heading in ipairs({false, true}) do
-    local state = engine(10)
-    local vehicle = {valid = true, name = "car", type = "car", speed = .25, orientation = bad_heading and .75 or .25,
-      position = {x = 10, y = bad_heading and 0 or 5}, surface = state.surface,
-      prototype = {braking_force = 10000 / 3, weight = 700, rotation_speed = .015,
-        friction_force = .002, collision_box = state.character.prototype.collision_box}}
-    vehicle.get_driver = function() return state.character end
-    state.player.vehicle, state.player.physical_vehicle = vehicle, vehicle
-    local runtime = vm(state); runtime.env.prototypes = {tile = {}}; runtime.init(); runtime.command(40)
-    local path = {{position = {x = 0, y = 0}}, {position = {x = 40, y = 0}}}
-    runtime.path(1, path)
-    local data = runtime.pd.get_all()[1]
-    data.current_waypoint = 2
-    data.vehicle_trajectory = {path = path, entity = vehicle, s = 100, revision = 5, source = 10}
+local function invalid_upgrade(name, speed, bad_heading, drift_mode)
+  local state = engine(10)
+  local tank = name == "tank"
+  local vehicle = {valid = true, name = name, type = "car", speed = speed, orientation = bad_heading and .75 or .25,
+    position = {x = 10, y = bad_heading and 0 or 5}, surface = state.surface,
+    prototype = {braking_force = (tank and 40000 or 10000) / 3, weight = tank and 20000 or 700,
+      rotation_speed = tank and .0035 or .015, friction_force = .002,
+      collision_box = state.character.prototype.collision_box}}
+  vehicle.get_driver = function() return state.character end
+  state.player.vehicle, state.player.physical_vehicle = vehicle, vehicle
+  local runtime = vm(state); runtime.env.prototypes = {tile = {}}
+  if drift_mode then runtime.env.settings.startup["hovercraft-drifting"] = {value = drift_mode} end
+  runtime.init(); runtime.command(40)
+  local path = {{position = {x = 0, y = 0}}, {position = {x = 40, y = 0}}}
+  runtime.path(1, path)
+  local data = runtime.pd.get_all()[1]
+  data.current_waypoint = 2
+  data.vehicle_trajectory = {path = path, entity = vehicle, s = 100, revision = 5, source = 10}
+  return state, runtime, vehicle, data
+end
+
+local function reload_upgrade(state, runtime)
+  local loaded = vm(state)
+  loaded.env.settings.startup = runtime.env.settings.startup
+  loaded.env.game = nil; loaded.load(); loaded.env.game = Fake.game(state)
+  assert(loaded.events[loaded.env.defines.events.on_tick], "repath braking scheduler was not rebound")
+  return loaded
+end
+
+local function assert_settled_repath(state, vehicle, data)
+  assert(state.next_path == 2, "settling did not schedule a new path")
+  local request = state.requests[2]
+  assert(request.start.x == vehicle.position.x and request.start.y == vehicle.position.y
+    and request.goal == data.goals[1].position, "repath did not use the settled pose")
+  assert(not data.vehicle_trajectory and not data.goals[1].path and data.current_waypoint == 1)
+  assert(data.stuck_state == "none" and not data.vehicle_repath_stop, "repath left stale braking state")
+end
+
+test("invalid revision upgrades brake straight and repath promptly for cars and tanks", function()
+  for _, name in ipairs({"car", "tank"}) do
+    local state, runtime, vehicle, data = invalid_upgrade(name, .25, name == "tank")
     runtime.tick(10)
     local riding = runtime.env.defines.riding
     assert(vehicle.riding_state.acceleration == riding.acceleration.braking
       and vehicle.riding_state.direction == riding.direction.straight)
-    assert(state.next_path == 1, "repath started while the car was still rolling")
-    local loaded = vm(state)
-    loaded.env.game = nil; loaded.load(); loaded.env.game = Fake.game(state)
+    assert(state.next_path == 1, "repath started while the vehicle was still rolling")
+    local loaded = reload_upgrade(state, runtime)
     vehicle.position, vehicle.speed = {x = 11, y = vehicle.position.y}, 0
+    for _ = 1, 10 do loaded.tick(); assert(state.next_path == 1) end
     loaded.tick()
-    assert(state.next_path == 2, "stopping did not schedule a new path on the next tick")
-    assert(state.requests[2].start == vehicle.position and state.requests[2].goal == data.goals[1].position)
-    assert(not data.vehicle_trajectory and not data.goals[1].path and data.current_waypoint == 1)
+    assert_settled_repath(state, vehicle, data)
   end
+end)
+
+test("Old-mode revision recovery waits for lateral drift to settle across reload", function()
+  local state, runtime, vehicle, data = invalid_upgrade("hovercraft", 0, false, "old")
+  runtime.tick(10)
+  assert(state.next_path == 1, "zero native speed triggered a repath without observing drift")
+  -- Old mode decays a lateral drift impulse even with no native motion.
+  local drift = .12 * .95
+  local drift_ticks = 0
+  while drift > .001 do
+    vehicle.position.y = vehicle.position.y + drift
+    runtime.tick()
+    assert(state.next_path == 1, "repath started while the hovercraft was drifting sideways")
+    drift = drift * .95
+    drift_ticks = drift_ticks + 1
+    if drift_ticks == 20 then
+      -- A config migration can revoke a legacy path during the stop.
+      data.goals[1].path_clearance = nil
+      runtime.migrate()
+      assert(not data.goals[1].path and state.next_path == 1, "migration restarted the moving leg")
+    end
+  end
+  assert(vehicle.position.y > 7, "fixture did not reproduce substantial drift")
+  for _ = 1, 5 do runtime.tick() end
+  local loaded = reload_upgrade(state, runtime)
+  for _ = 1, 4 do loaded.tick(); assert(state.next_path == 1) end
+  loaded.tick()
+  assert_settled_repath(state, vehicle, data)
+end)
+
+test("New-mode revision recovery cuts brake impulses that cross zero across reload", function()
+  local state, runtime, vehicle, data = invalid_upgrade("electric-hovercraft", .015, false, "new")
+  runtime.tick(10)
+  local riding = runtime.env.defines.riding
+  assert(vehicle.riding_state.acceleration == riding.acceleration.braking and state.next_path == 1)
+  local loaded = reload_upgrade(state, runtime)
+  vehicle.speed = -.013 -- Scripted brake crossed zero without reporting zero.
+  vehicle.position.y = vehicle.position.y + 1 / 32
+  loaded.tick()
+  assert(vehicle.speed == 0 and vehicle.riding_state.acceleration == riding.acceleration.nothing
+    and vehicle.riding_state.direction == riding.direction.straight, "zero crossing kept applying reverse thrust")
+  for _ = 1, 119 do loaded.tick(); assert(state.next_path == 1, "repath skipped New-mode settling") end
+  loaded.tick()
+  assert_settled_repath(state, vehicle, data)
+end)
+
+test("revision recovery times out without repathing from persistent drift, including queued goals", function()
+  local state, runtime, vehicle = invalid_upgrade("hovercraft", 0, false, "old")
+  runtime.command(80, 0, true)
+  assert(state.next_path == 2)
+  runtime.tick(10)
+  for _ = 1, 600 do
+    vehicle.position.y = vehicle.position.y + .02
+    runtime.tick()
+    assert(state.next_path == 2, "continued drift started a path before settling")
+  end
+  assert(not runtime.pd.get_all()[1], "recovery waited forever for a stop")
+  assert(not next(state.storage.c2m_path_requests), "timeout left a queued path request behind")
 end)
 
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end
