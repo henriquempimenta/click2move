@@ -2,6 +2,7 @@
 -- Positions below model observed engine motion. The actual production control,
 -- movement, navigation, path callback, cancellation and braking handlers run.
 local Fake = dofile("tests/support/fake-factorio.lua")
+local Sim = dofile("tests/support/vehicle-sim.lua")
 local function equal(actual, expected, reason)
   assert(actual == expected, (reason or "values differ") .. ": " .. tostring(actual) .. " ~= " .. tostring(expected))
 end
@@ -251,6 +252,85 @@ test("vehicle arrival radius cannot widen the corridor used as movement evidence
   runtime.tick(60, point(5, 5)); equal(data.current_waypoint, 2)
   runtime.tick(60, point(15, 5)); equal(data.current_waypoint, 2,
     "offset5 must remain outside the straight corridor even with radius6")
+end)
+
+test("a fast car already along the incoming line consumes multiple nearby straight nodes", function()
+  local state, runtime = fixture("car", 1, 1.2)
+  local route = path({point(0), point(10), point(11), point(12), point(100)})
+  local data = {current_waypoint = 2}
+  state.entity.position = point(14, .1)
+  equal(runtime.navigation.advance_waypoints(data, state.entity, route, 5.6 ^ 2, 1, 0, 1), 3)
+  equal(data.current_waypoint, 5)
+end)
+
+test("a fast car beside the outgoing leg rounds a zero-margin corner without doubling back", function()
+  -- Budgets are the pre-corridor baselines (87 ticks/6.2 tiles on 2.1,
+  -- 402 ticks/15.6 tiles on 2.0's weaker brakes) plus a small allowance.
+  for _, case in ipairs({{"2.1", 120, 7}, {"2.0", 440, 17}}) do
+    local result = Sim.simulate({points = {point(0), point(4), point(4, 30)}, margin = 0,
+      initial_speed = .7, orientation = .375, max_ticks = case[2], engine = case[1]})
+    assert(result.arrived, case[1] .. " car did not arrive within " .. case[2] .. " ticks")
+    assert(result.max_corridor <= case[3], case[1] .. " car strayed " .. result.max_corridor .. " tiles from the route")
+    equal(result.stuck, 0)
+  end
+end)
+
+test("a fast car rounds obtuse and densely sampled zero-margin turns without doubling back", function()
+  -- Guards against narrowing waypoint progress below a car's turning overshoot.
+  -- Budgets are the current baselines plus a small allowance.
+  local dense = {}
+  for i = 0, 30 do dense[#dense + 1] = point(i) end
+  for i = 1, 30 do dense[#dense + 1] = point(30 + 15 * i / 30, 25.981 * i / 30) end
+  for _, case in ipairs({
+      {"obtuse 2.1", {point(0), point(4), point(-11, 25.981)}, .375, "2.1", 220},
+      {"obtuse 2.0", {point(0), point(4), point(-11, 25.981)}, .375, "2.0", 410},
+      {"dense 2.1", dense, .25, "2.1", 300},
+      {"dense 2.0", dense, .25, "2.0", 190}}) do
+    local result = Sim.simulate({points = case[2], margin = 0, initial_speed = .7, orientation = case[3],
+      max_ticks = case[5], engine = case[4]})
+    assert(result.arrived, case[1] .. " car did not arrive within " .. case[5] .. " ticks")
+    equal(result.stuck, 0)
+  end
+end)
+
+test("an actor before a hairpin tip is not advanced by the returning leg", function()
+  -- The outgoing leg passes within the corridor of the incoming centreline
+  -- 3.5 tiles before the tip; the actor has not gone round it yet.
+  local state, runtime = fixture("car", 1, 0)
+  state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+  runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+  local data = runtime.route({point(-30), point(10), point(-30, 8), point(-50, 8)})
+  data.current_waypoint = 2
+  for _ = 1, 4 do
+    runtime.tick(1, point(6.5))
+    equal(data.current_waypoint, 2, "stationary car skipped the hairpin tip")
+  end
+  for x = 6.5, 9, .5 do
+    runtime.tick(1, point(x))
+    equal(data.current_waypoint, 2, "car moving along the incoming leg skipped the tip at x=" .. x)
+  end
+
+  local cstate, cruntime = fixture("character", 1, 1.125)
+  cstate.entity.position = point(1)
+  local cdata = cruntime.route({point(-5), point(2), point(-4, 1.25), point(-7, 1.25)})
+  cdata.current_waypoint = 2
+  cruntime.tick(1, point(1))
+  equal(cdata.current_waypoint, 2, "character skipped the hairpin tip")
+end)
+
+test("a boosted character advances when its first step lands beside the outgoing leg", function()
+  local speed = 1.125
+  local state, runtime = fixture("character", 1, speed)
+  local start = point(4.375, -.15625)
+  state.entity.position = start
+  local data = runtime.route({point(4), point(5), point(5, 5)})
+  runtime.tick(1, start)
+  equal(data.current_waypoint, 2)
+  equal(state.entity.walking_state.direction, runtime.env.defines.direction.southeast)
+  local step = speed / math.sqrt(2)
+  runtime.tick(1, point(start.x + step, start.y + step))
+  equal(data.current_waypoint, 3, "the diagonal step must advance the corner")
+  equal(state.entity.walking_state.direction, runtime.env.defines.direction.southwest)
 end)
 
 test("a stationary vehicle cannot consume nearby unreached corners by proximity alone", function()
@@ -1083,6 +1163,20 @@ test("long paths have bounded node inspection and never consume the final index"
   data.current_waypoint = #proxy
   runtime.navigation.advance_waypoints(data, state.entity, proxy, 1000000, 180)
   equal(data.current_waypoint, #proxy)
+end)
+
+test("a long run of duplicate nodes keeps node inspection bounded", function()
+  local state, runtime = fixture("car", 60, 0)
+  local values = {{position = point(0)}}
+  for index = 2, 10000 do values[index] = {position = point(10)} end
+  values[10001] = {position = point(10, 20)}
+  local reads = 0
+  local proxy = setmetatable({}, {__len = function() return #values end,
+    __index = function(_, key) reads = reads + 1; return values[key] end})
+  local data = {current_waypoint = 9990}
+  state.entity.position = point(12)
+  runtime.navigation.advance_waypoints(data, state.entity, proxy, 5 ^ 2, 60, 0, 1)
+  assert(reads <= 512, "duplicate lookback performed unbounded work: " .. reads .. " reads")
 end)
 
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end

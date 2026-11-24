@@ -941,18 +941,101 @@ test("New-mode revision recovery cuts brake impulses that cross zero across relo
   assert_settled_repath(state, vehicle, data)
 end)
 
-test("revision recovery times out without repathing from persistent drift, including queued goals", function()
-  local state, runtime, vehicle = invalid_upgrade("hovercraft", 0, false, "old")
-  runtime.command(80, 0, true)
-  assert(state.next_path == 2)
-  runtime.tick(10)
-  for _ = 1, 600 do
+local function drift_for(state, runtime, vehicle, ticks)
+  local requests = state.next_path
+  for _ = 1, ticks do
     vehicle.position.y = vehicle.position.y + .02
     runtime.tick()
-    assert(state.next_path == 2, "continued drift started a path before settling")
+    assert(state.next_path == requests, "continued drift started a path before settling")
   end
-  assert(not runtime.pd.get_all()[1], "recovery waited forever for a stop")
-  assert(not next(state.storage.c2m_path_requests), "timeout left a queued path request behind")
+end
+
+test("revision recovery pauses once and preserves queued goals, rendering and requests", function()
+  local state, runtime, vehicle, data = invalid_upgrade("hovercraft", 0, false, "old")
+  runtime.command(80, 0, true)
+  local first, second = data.goals[1], data.goals[2]
+  local first_render, second_render = first.rendering, second.rendering
+  runtime.tick(10)
+  drift_for(state, runtime, vehicle, 599)
+  assert(not data.repath_pause and #state.printed == 0)
+  drift_for(state, runtime, vehicle, 1)
+  assert(data.repath_pause.reason == "settle-timeout" and data.stuck_state == "repathing")
+  assert(runtime.pd.get_all()[1] == data and #data.goals == 2
+    and data.goals[1] == first and data.goals[2] == second)
+  assert(first.rendering == first_render and second.rendering == second_render)
+  assert(first_render.markers[1].valid and second_render.markers[1].valid)
+  assert(vehicle.riding_state.acceleration == runtime.env.defines.riding.acceleration.nothing)
+  assert(#state.printed == 1 and state.printed[1][1] == "click2move.vehicle-repath-paused")
+  assert(state.storage.c2m_path_requests[2].goal == second)
+  runtime.path(2, {{position = {x = 40, y = 0}}, {position = {x = 80, y = 0}}})
+  assert(second.path and data.repath_pause, "prefetch callback interrupted the pause")
+
+  first.path_clearance = nil
+  runtime.migrate()
+  assert(first.path and first.rendering == first_render and data.repath_pause,
+    "migration revoked the paused route")
+  drift_for(state, runtime, vehicle, 60)
+  assert(#state.printed == 1)
+end)
+
+test("low-rate Old-mode drift prevents an automatic retry after pausing", function()
+  local state, runtime, vehicle, data = invalid_upgrade("hovercraft", 0, false, "old")
+  runtime.tick(10)
+  drift_for(state, runtime, vehicle, 600)
+  assert(data.repath_pause and vehicle.speed == 0)
+  for tick = 1, 100 do
+    if tick % 10 == 0 then vehicle.position.y = vehicle.position.y + 1 / 256 end
+    runtime.tick()
+    assert(data.repath_pause and state.next_path == 1, "slow drift started a path before settling")
+  end
+  assert(#state.printed == 1)
+end)
+
+test("a paused revision recovery retries after 30 stable ticks and stays paused at a second timeout", function()
+  local state, runtime, vehicle, data = invalid_upgrade("hovercraft", 0, false, "old")
+  runtime.tick(10)
+  drift_for(state, runtime, vehicle, 600)
+  assert(data.repath_pause and #state.printed == 1)
+  vehicle.speed = -.01
+  for _ = 1, 35 do runtime.tick() end
+  assert(state.next_path == 1 and data.repath_pause, "native speed did not prevent a retry")
+  vehicle.speed = 0
+  for _ = 1, 15 do runtime.tick() end
+  local loaded = reload_upgrade(state, runtime)
+  for _ = 1, 14 do loaded.tick(); assert(state.next_path == 1) end
+  loaded.tick()
+  assert_settled_repath(state, vehicle, data)
+  assert(not data.repath_pause and data.goals[1].repath_retried)
+
+  -- Another invalid trajectory on the replacement path exercises the real
+  -- recovery entry point and callback reset with the same queued goal.
+  loaded.env.prototypes = {tile = {}}
+  local path = {{position = {x = 0, y = 0}}, {position = {x = 40, y = 0}}}
+  loaded.path(2, path)
+  data.current_waypoint = 2
+  data.vehicle_trajectory = {path = path, entity = vehicle, s = 100, revision = 5, source = 10}
+  for _ = 1, 10 do loaded.tick() end
+  assert(data.vehicle_repath_stop)
+  drift_for(state, loaded, vehicle, 600)
+  assert(data.repath_pause and loaded.pd.get_all()[1] == data)
+  assert(#state.printed == 2 and state.printed[2][1] == "click2move.vehicle-repath-paused")
+  assert(not loaded.events[loaded.env.defines.events.on_tick], "exhausted pause kept the per-tick handler")
+  for _ = 1, 620 do loaded.tick() end
+  assert(data.repath_pause and state.next_path == 2 and #state.printed == 2)
+  assert(vehicle.riding_state.acceleration == loaded.env.defines.riding.acceleration.nothing)
+end)
+
+test("manual input, cancel and exiting the vehicle clear a paused revision recovery", function()
+  local exit_vehicle = Fake.defines().events.on_player_driving_changed_state
+  for _, action in ipairs({"c2m-manual-move-up", "c2m-cancel-command", exit_vehicle}) do
+    local state, runtime, vehicle, data = invalid_upgrade("hovercraft", 0, false, "old")
+    runtime.tick(10)
+    drift_for(state, runtime, vehicle, 600)
+    assert(data.repath_pause)
+    if action == exit_vehicle then state.player.vehicle, state.player.physical_vehicle = nil, nil end
+    runtime.events[action]({player_index = 1, input_name = action})
+    assert(not data.repath_pause and not runtime.pd.get_all()[1])
+  end
 end)
 
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end

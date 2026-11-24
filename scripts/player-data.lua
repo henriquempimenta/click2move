@@ -17,6 +17,7 @@ local PlayerData = {}
 ---@field vehicle_reference? table committed certified curve, saved for deterministic reload/join behavior
 ---@field retry_count? uint32
 ---@field retry_at? uint32
+---@field repath_retried? boolean automatic retry used for this leg
 
 ---@class PlayerMoveData
 ---@field preview? boolean route is visual-only until replaced by a fresh command
@@ -41,6 +42,7 @@ local PlayerData = {}
 ---@field vehicle_moved_tick? uint32
 ---@field vehicle_arrival? VehicleStopState
 ---@field vehicle_repath_stop? VehicleStopState
+---@field repath_pause? {reason: string, position: MapPosition, tick: uint32, stationary_ticks: uint32}
 ---@field closest_dist_to_goal number   -- Best progress made so far
 ---@field no_progress_ticks uint32      -- Actual game ticks without progress
 ---@field last_progress_tick? uint32
@@ -131,6 +133,7 @@ function PlayerData.reset_movement_state(data, preserve_mode)
   data.last_position = nil
   data.vehicle_arrival = nil
   data.vehicle_repath_stop = nil
+  data.repath_pause = nil
   data.vehicle_reapproach = nil
   data.vehicle_speed_sample = nil
   data.vehicle_trajectory = nil
@@ -268,7 +271,12 @@ function PlayerData.stop_input(entity_to_move, data)
       end
       if data then data.spider_destination = nil end
     elseif entity_to_move.type == "car" then
-      VehicleBraking.apply(entity_to_move)
+      if data and data.repath_pause then
+        entity_to_move.riding_state = {direction = defines.riding.direction.straight,
+          acceleration = defines.riding.acceleration.nothing}
+      else
+        VehicleBraking.apply(entity_to_move)
+      end
     end
   end
 end

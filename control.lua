@@ -24,6 +24,8 @@ local function needs_continuous_updates(data)
   local entity = data.move_entity
   local goal = data.goals and data.goals[1]
   if data.preview then return data.preview_braking ~= nil end
+  -- An exhausted recovery stays paused and only needs periodic ownership checks.
+  if data.repath_pause and goal and goal.repath_retried then return false end
   return entity and entity.valid and (data.stuck_state == "sliding" or data.stuck_state == "reversing"
     or data.stuck_state == "repathing"
     or data.character_arrival or data.corner_approach or data.waypoint_scan_pending or entity.type == "spider-vehicle"
@@ -357,10 +359,13 @@ script.on_configuration_changed(function()
     else
       -- Paths saved before 0.1.16 do not record their clearance. Replace them,
       -- so shortcuts are judged against the corridor the pathfinder checked.
+      -- Keep the paused leg visible until recovery actually requests its replacement.
       if data.move_entity.type ~= "spider-vehicle" then
         for index = math.min(#data.goals, Pathfinding.PREFETCH_GOALS), 1, -1 do
           local goal = data.goals[index]
-          if goal.path and goal.path_clearance == nil then Pathfinding.invalidate_goal(player_index, index) end
+          if goal.path and goal.path_clearance == nil and not (index == 1 and data.repath_pause) then
+            Pathfinding.invalidate_goal(player_index, index)
+          end
         end
       end
       Pathfinding.request_paths_for_player(player_index, true)

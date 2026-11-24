@@ -21,6 +21,7 @@ local Movement = {}
 local VEHICLE_BRAKING_LOOKAHEAD = 30
 -- Allow ten seconds to brake and observe a stop (New drift alone observes two).
 local VEHICLE_REPATH_STOP_TIMEOUT = 600
+local VEHICLE_REPATH_PAUSE_TICKS = 30
 -- The native autopilot completes a destination once the spider is under two
 -- tiles from it, measured after that tick's movement, for any speed or spider
 -- size. tests/engine/spiders.lua checks every native arrival against this.
@@ -191,7 +192,37 @@ function Movement.handle_straight_line(player_index, data, player, request_paths
   return false, changed_gui  -- Continue
 end
 
+local function repath_from_stop(player_index, data)
+  -- The new corridor starts at the pose where the vehicle actually stops.
+  PlayerData.reset_movement_state(data, true)
+  Pathfinding.invalidate_goal(player_index)
+  Pathfinding.request_paths_for_player(player_index)
+end
+
 local function brake_and_repath(player_index, data, player, vehicle)
+  local goal = data.goals[1]
+  local pause = data.repath_pause
+  if pause then
+    if goal.repath_retried then return false end
+    local position = vehicle.position
+    local speed_tolerance, position_tolerance = VehicleBraking.stop_tolerances(vehicle)
+    if game.tick == pause.tick + 1 and math.abs(vehicle.speed) <= speed_tolerance
+        and Util.distance_sq(position, pause.position) < position_tolerance ^ 2 then
+      pause.stationary_ticks = pause.stationary_ticks + 1
+    else
+      -- Anchor the entire observation window so slow drift can still reset it.
+      pause.position = {x = position.x, y = position.y}
+      pause.stationary_ticks = 0
+    end
+    pause.tick = game.tick
+    if pause.stationary_ticks >= VEHICLE_REPATH_PAUSE_TICKS then
+      -- Keep the retry limit for this leg across the controller reset and path callback.
+      goal.repath_retried = true
+      repath_from_stop(player_index, data)
+    end
+    return false
+  end
+
   local stop = data.vehicle_repath_stop
   if not stop then
     stop = VehicleBraking.begin_settle(vehicle)
@@ -202,14 +233,16 @@ local function brake_and_repath(player_index, data, player, vehicle)
   end
 
   if VehicleBraking.settle(vehicle, stop) then
-    -- The new corridor starts at the pose where braking actually stops us.
-    PlayerData.reset_movement_state(data, true)
-    Pathfinding.invalidate_goal(player_index)
-    Pathfinding.request_paths_for_player(player_index)
+    repath_from_stop(player_index, data)
   elseif game.tick - stop.started_tick >= VEHICLE_REPATH_STOP_TIMEOUT then
-    -- Dropping just the first goal would immediately route its successor from
-    -- the moving pose. Cancel the queue and leave the last brake input intact.
-    GUI.cancel_movement(player, "vehicle did not settle for repath", true)
+    -- Stay in repath recovery so pathfinding still defers the active leg.
+    local position = vehicle.position
+    data.repath_pause = {reason = "settle-timeout", position = {x = position.x, y = position.y},
+      tick = game.tick, stationary_ticks = 0}
+    data.vehicle_repath_stop = nil
+    PlayerData.stop_input(vehicle, data)
+    player.print({"click2move.vehicle-repath-paused"})
+    PlayerData.notify_changed()
   end
   return false
 end

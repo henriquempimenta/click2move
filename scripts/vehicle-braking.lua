@@ -27,18 +27,23 @@ end
 -- Returns the speed/position tolerances and observation time for a stopped
 -- vehicle. Hovercrafts' New mode has sub-tile jitter even with no control input.
 ---@param vehicle LuaEntity
----@param previous_speed? number
 ---@return number speed_tolerance, number position_tolerance, integer stationary_ticks
-function VehicleBraking.apply(vehicle, previous_speed)
-  local speed_tolerance, position_tolerance, stationary_ticks = 0, 0.0001, 10
+function VehicleBraking.stop_tolerances(vehicle)
   local drift_setting = hovercrafts[vehicle.name] and settings.startup["hovercraft-drifting"]
   if drift_setting and drift_setting.value == "new" then
     -- Quantized virtual friction can move a few position quanta during the
     -- observation window, especially on laser models. Tolerate fewer than four quanta;
     -- the fixed anchor still rejects sustained drift over the whole window.
-    speed_tolerance, position_tolerance, stationary_ticks = 0.001, 1 / 64, 120
+    return 0.001, 1 / 64, 120
   end
+  return 0, 0.0001, 10
+end
 
+---@param vehicle LuaEntity
+---@param previous_speed? number
+---@return number speed_tolerance, number position_tolerance, integer stationary_ticks
+function VehicleBraking.apply(vehicle, previous_speed)
+  local speed_tolerance, position_tolerance, stationary_ticks = VehicleBraking.stop_tolerances(vehicle)
   local acceleration = defines.riding.acceleration.braking
   local crossed_zero = previous_speed and vehicle.speed * previous_speed < 0
   if speed_tolerance > 0 and (math.abs(vehicle.speed) <= speed_tolerance or crossed_zero) then
