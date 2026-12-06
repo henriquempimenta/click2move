@@ -7,18 +7,73 @@
 ]]
 
 local Config = require("scripts/config")
+local CompatProfiles = require("scripts/compat-profiles")
 local PlayerData = require("scripts/player-data")
+local Navigation = require("scripts/navigation")
 local Rendering = require("scripts/rendering")
 local GUI = require("scripts/gui")
 local Pathfinding = require("scripts/pathfinding")
 local Movement = require("scripts/movement")
 local Mode = require("scripts/mode")
+local RouteInvalidation = require("scripts/route-invalidation")
+local VehicleSpeed = require("scripts/vehicle-speed")
+
+CompatProfiles.set_change_handler(function(clear_references)
+  VehicleSpeed.invalidate_caches()
+  if clear_references ~= false then
+    for _, data in pairs(PlayerData.get_all()) do
+      for _, goal in ipairs(data.goals or {}) do
+        goal.vehicle_reference = nil
+      end
+    end
+  end
+end)
+CompatProfiles.register_remote_interface()
 
 PlayerData.set_cancel_handler(Pathfinding.cancel_player)
+if Pathfinding.set_route_change_handler then
+  Pathfinding.set_route_change_handler(function(player_index, data)
+    if data then RouteInvalidation.index_player(player_index, data)
+    else RouteInvalidation.unindex_player(player_index) end
+  end)
+end
 
 local on_tick
 local registered_update_interval
 local registered_continuous_handler = false
+local registered_world_handlers = false
+
+local function on_entity_built(event) RouteInvalidation.on_entity_changed(event, true, false) end
+local function on_entity_removed(event) RouteInvalidation.on_entity_changed(event, false, false) end
+local function on_entity_rotated(event) RouteInvalidation.on_entity_changed(event, true, true) end
+local function on_tiles_changed(event) RouteInvalidation.on_tiles_changed(event) end
+
+local function set_world_event(event_id, handler)
+  if event_id then script.on_event(event_id, handler) end
+end
+
+local function register_world_handlers()
+  -- Derive handler registration strictly from persisted storage state so
+  -- host and joining/reloaded clients always bind the exact same handlers.
+  local active = RouteInvalidation.has_persisted_routes()
+  if active == registered_world_handlers then return end
+  registered_world_handlers = active
+  local ev = defines.events
+  set_world_event(ev.on_built_entity, active and on_entity_built or nil)
+  set_world_event(ev.on_robot_built_entity, active and on_entity_built or nil)
+  set_world_event(ev.script_raised_built, active and on_entity_built or nil)
+  set_world_event(ev.script_raised_revive, active and on_entity_built or nil)
+  set_world_event(ev.on_player_mined_entity, active and on_entity_removed or nil)
+  set_world_event(ev.on_robot_mined_entity, active and on_entity_removed or nil)
+  set_world_event(ev.on_entity_died, active and on_entity_removed or nil)
+  set_world_event(ev.script_raised_destroy, active and on_entity_removed or nil)
+  set_world_event(ev.on_player_rotated_entity, active and on_entity_rotated or nil)
+  set_world_event(ev.on_player_built_tile, active and on_tiles_changed or nil)
+  set_world_event(ev.on_robot_built_tile, active and on_tiles_changed or nil)
+  set_world_event(ev.on_player_mined_tile, active and on_tiles_changed or nil)
+  set_world_event(ev.on_robot_mined_tile, active and on_tiles_changed or nil)
+  set_world_event(ev.script_raised_set_tiles, active and on_tiles_changed or nil)
+end
 
 local function needs_continuous_updates(data)
   local entity = data.move_entity
@@ -45,15 +100,26 @@ local function register_tick_handler()
   end
   local needs_continuous_handler = false
   if interval > 1 then
-    for _, data in pairs(PlayerData.get_all()) do
-      if needs_continuous_updates(data) then needs_continuous_handler = true; break end
+    if RouteInvalidation.has_pending_flush() then
+      needs_continuous_handler = true
+    else
+      for _, data in pairs(PlayerData.get_all()) do
+        if needs_continuous_updates(data) then needs_continuous_handler = true; break end
+      end
     end
   end
   if needs_continuous_handler ~= registered_continuous_handler then
     script.on_event(defines.events.on_tick, needs_continuous_handler and between_movement_updates or nil)
     registered_continuous_handler = needs_continuous_handler
   end
+  register_world_handlers()
 end
+
+RouteInvalidation.set_handlers({
+  request_background_repath = Pathfinding.request_background_repath,
+  begin_urgent_repath = Movement.begin_world_repath,
+  on_subscription_changed = register_tick_handler
+})
 
 local function enable_click2move_mode(player)
   if player and player.valid then
@@ -86,6 +152,7 @@ local function on_runtime_mod_setting_changed(event)
           or not PlayerData.check_route_surface(data, entity) then return end
       if event.setting == "c2m-debug-preview" and Config.get(event.player_index).debug_preview then
         data.preview = true
+        RouteInvalidation.unindex_player(event.player_index)
         PlayerData.stop_input(data.move_entity, data)
         PlayerData.reset_movement_state(data, true)
         PlayerData.begin_preview_stop(data)
@@ -246,6 +313,7 @@ end
 
 -- Main per-interval update
 on_tick = function(event, continuous_only)
+  RouteInvalidation.on_tick(event.tick)
   if not continuous_only then Pathfinding.on_tick(event.tick) end
   for player_index, data in pairs(PlayerData.get_all()) do
     if continuous_only and not needs_continuous_updates(data) then goto continue_player_loop end
@@ -342,15 +410,20 @@ local function register_handlers()
 end
 
 script.on_init(function()
+  CompatProfiles.init()
   PlayerData.init()
   Pathfinding.init()
+  RouteInvalidation.init()
   register_handlers()
   for _, player in pairs(game.players) do enable_click2move_mode(player) end
 end)
 
 script.on_configuration_changed(function()
   PlayerData.migrate()
+  CompatProfiles.init()
+  CompatProfiles.invalidate_profiles()
   Pathfinding.init()
+  RouteInvalidation.init()
   register_handlers()
   for player_index, data in pairs(PlayerData.get_all()) do
     if data.is_straight_line_move then
@@ -371,11 +444,15 @@ script.on_configuration_changed(function()
       Pathfinding.request_paths_for_player(player_index, true)
     end
   end
+  RouteInvalidation.rebuild_index()
   for _, player in pairs(game.players) do GUI.update(player.index) end
 end)
 
 script.on_load(function()
+  CompatProfiles.load()
   PlayerData.load()
   Pathfinding.load()
+  Navigation.prepare_persisted_paths(PlayerData.get_all())
+  RouteInvalidation.load()
   register_handlers()
 end)

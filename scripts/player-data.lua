@@ -12,6 +12,8 @@ local PlayerData = {}
 ---@class MoveGoal
 ---@field position MapPosition
 ---@field path_id? uint32
+---@field bg_path_id? uint32 pending background repath request after a distant world change
+---@field no_cache? boolean bypass Factorio's pathfinder cache on the next request
 ---@field path? PathfinderWaypoint[]
 ---@field path_clearance? number margin the pathfinder kept clear around path; nil when unknown
 ---@field vehicle_reference? table committed certified curve, saved for deterministic reload/join behavior
@@ -36,7 +38,7 @@ local PlayerData = {}
 ---@field goals MoveGoal[]
 ---@field vehicle_reapproach? boolean
 ---@field vehicle_speed_sample? {tick: uint32, speed: number, accelerating: boolean}
----@field vehicle_trajectory? {path: PathfinderWaypoint[], entity: LuaEntity, s: number, revision: number, source?: number}
+---@field vehicle_trajectory? {path: PathfinderWaypoint[], entity: LuaEntity, s: number, revision: number, source?: number, x?: number, y?: number}
 ---@field vehicle_acceleration? number fastest acceleration seen on this route, tiles per tick per tick
 ---@field vehicle_last_position? MapPosition
 ---@field vehicle_moved_tick? uint32

@@ -1721,20 +1721,27 @@ local function project_segment(segment, position, minimum_s)
   return s, math.sqrt((position.x - x) ^ 2 + (position.y - y) ^ 2)
 end
 
--- Local projection, never an all-path scan.
-function Trajectory.project(plan, position, path_index, minimum_s, reference_s)
+-- Local projection, never an all-path scan. Optional `max_s` bounds forward
+-- jumps onto later segments (index > anchor) so intersecting or close parallel
+-- branches cannot steal projection across a loop.
+function Trajectory.project(plan, position, path_index, minimum_s, reference_s, max_s)
   if #plan.segments == 0 then return 0, plan.point and distance(position, plan.point) or math.huge, 0 end
   local waypoint = clamp(path_index or 1, 1, #plan.path_distances)
   local anchor = reference_s and segment_at(plan, clamp(reference_s, 0, plan.total_length))
     or plan.waypoint_segments[waypoint]
   local floor = clamp(minimum_s or 0, 0, plan.total_length)
   if minimum_s then anchor = math.max(anchor, segment_at(plan, floor)) end
+  local ceiling = max_s and clamp(max_s, floor, plan.total_length) or nil
   local first, last = math.max(1, anchor - PROJECT_NEIGHBORS), math.min(#plan.segments, anchor + PROJECT_NEIGHBORS)
   local best_s, best_distance, best_index
   for index = first, last do
     local segment = plan.segments[index]
-    if segment.end_s >= floor then
+    if segment.end_s >= floor and (not ceiling or index <= anchor or segment.start_s <= ceiling) then
       local s, offset = project_segment(segment, position, floor)
+      if ceiling and index > anchor and s > ceiling then
+        local x, y = sample_segment_scalar(segment, ceiling)
+        s, offset = ceiling, math.sqrt((position.x - x) ^ 2 + (position.y - y) ^ 2)
+      end
       local better = not best_distance or offset < best_distance - TIE_DISTANCE
       if not better and offset <= best_distance + TIE_DISTANCE then
         -- Overlapping legs (an exact reversal) are equally near. Keep the
@@ -1765,8 +1772,8 @@ end
 
 -- Zero-allocation 7-scalar local projection frame:
 -- s, offset, signed_offset, tx, ty, curvature, segment_index
-function Trajectory.project_frame(plan, position, path_index, minimum_s, reference_s)
-  return projection_frame(plan, position, Trajectory.project(plan, position, path_index, minimum_s, reference_s))
+function Trajectory.project_frame(plan, position, path_index, minimum_s, reference_s, max_s)
+  return projection_frame(plan, position, Trajectory.project(plan, position, path_index, minimum_s, reference_s, max_s))
 end
 
 -- After a rebuild, the same patch of raw path can contain a different number

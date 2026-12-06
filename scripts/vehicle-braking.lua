@@ -1,4 +1,5 @@
 local Util = require("scripts/util")
+local CompatProfiles = require("scripts/compat-profiles")
 
 local VehicleBraking = {}
 
@@ -16,19 +17,29 @@ local hovercrafts = {
   ["laser-hovercraft"] = true
 }
 
--- Hovercrafts keep a drift velocity of their own, outside vehicle.speed, so
--- the native braking model cannot predict where they stop.
+-- Hovercrafts and scripted/drifting modded vehicles keep a drift velocity of
+-- their own outside vehicle.speed, so native braking cannot predict their stop.
 ---@param vehicle LuaEntity
 ---@return boolean
 function VehicleBraking.drifts(vehicle)
+  local profile = CompatProfiles.get_vehicle_profile_raw(vehicle.name)
+  if profile then
+    if profile.scripted_movement ~= nil then return profile.scripted_movement end
+    if profile.drift_position_tolerance ~= nil then return profile.drift_position_tolerance > 0.0001 end
+  end
   return hovercrafts[vehicle.name] == true
 end
 
 -- Returns the speed/position tolerances and observation time for a stopped
--- vehicle. Hovercrafts' New mode has sub-tile jitter even with no control input.
+-- vehicle. Registered compatibility profiles take precedence over built-ins.
+-- Hovercrafts' New mode has sub-tile jitter even with no control input.
 ---@param vehicle LuaEntity
 ---@return number speed_tolerance, number position_tolerance, integer stationary_ticks
 function VehicleBraking.stop_tolerances(vehicle)
+  local profile = CompatProfiles.get_vehicle_profile_raw(vehicle.name)
+  if profile and profile.drift_position_tolerance ~= nil then
+    return profile.drift_speed_tolerance or 0, profile.drift_position_tolerance, profile.drift_stationary_ticks or 10
+  end
   local drift_setting = hovercrafts[vehicle.name] and settings.startup["hovercraft-drifting"]
   if drift_setting and drift_setting.value == "new" then
     -- Quantized virtual friction can move a few position quanta during the

@@ -12,7 +12,11 @@ function Fake.defines()
     controllers = {character = 1, remote = 2}, gui_type = {none = 0}, inventory = {character_armor = 1},
     events = {on_tick = 1, on_script_path_request_finished = 2, on_gui_click = 3, on_lua_shortcut = 4,
       on_player_created = 5, on_runtime_mod_setting_changed = 6, on_player_driving_changed_state = 7,
-      on_spider_command_completed = 8, on_player_used_spidertron_remote = 9}
+      on_spider_command_completed = 8, on_player_used_spidertron_remote = 9,
+      on_built_entity = 10, on_robot_built_entity = 11, on_player_mined_entity = 12, on_robot_mined_entity = 13,
+      on_entity_died = 14, on_player_rotated_entity = 15, on_player_built_tile = 16, on_robot_built_tile = 17,
+      on_player_mined_tile = 18, on_robot_mined_tile = 19, script_raised_built = 20, script_raised_destroy = 21,
+      script_raised_revive = 22, script_raised_set_tiles = 23}
   }
 end
 
@@ -63,9 +67,11 @@ function Fake.player(state, fields)
   return player
 end
 
--- The game table a reload sees: the current tick and the player.
+-- The game table a reload sees: the current tick, players, and surfaces.
 function Fake.game(state)
-  return {tick = state.tick, players = {[1] = state.player}}
+  local players = state.players or {[1] = state.player}
+  local surfaces = state.surfaces or (state.surface and {[state.surface.index or 1] = state.surface} or {})
+  return {tick = state.tick, players = players, surfaces = surfaces}
 end
 
 ---@param state table storage, tick, surface, player, global_settings and player_settings
@@ -76,7 +82,25 @@ function Fake.vm(state)
   env.storage = state.storage
   env.defines = Fake.defines()
   env.settings = {global = state.global_settings, startup = {}, get_player_settings = function() return state.player_settings end}
-  env.remote = {interfaces = {}}
+  local remote_interfaces = {}
+  env.remote = {
+    interfaces = remote_interfaces,
+    add_interface = function(name, functions)
+      assert(type(name) == "string" and name ~= "", "interface name must be a non-empty string")
+      assert(remote_interfaces[name] == nil, "remote interface already exists: " .. name)
+      remote_interfaces[name] = functions
+    end,
+    remove_interface = function(name)
+      remote_interfaces[name] = nil
+    end,
+    call = function(name, fn_name, ...)
+      local iface = remote_interfaces[name]
+      if not iface then error("Unknown remote interface: " .. tostring(name)) end
+      local fn = iface[fn_name]
+      if type(fn) ~= "function" then error("Unknown remote function: " .. tostring(name) .. "." .. tostring(fn_name)) end
+      return fn(...)
+    end
+  }
   env.game = Fake.game(state)
   env.script = {
     on_event = function(event, handler)
@@ -106,7 +130,10 @@ function Fake.vm(state)
   runtime.navigation = env.require("scripts/navigation")
   runtime.movement = env.require("scripts/movement")
   runtime.pathfinding = env.require("scripts/pathfinding")
+  runtime.vehicle_braking = env.require("scripts/vehicle-braking")
   runtime.vehicle_speed = env.require("scripts/vehicle-speed")
+  runtime.route_invalidation = env.require("scripts/route-invalidation")
+  runtime.compat_profiles = env.require("scripts/compat-profiles")
   runtime.command_at = function(position, queued)
     local name = queued and "c2m-move-command-queue" or "c2m-move-command"
     runtime.events[name]({player_index = 1, input_name = name, cursor_position = position})

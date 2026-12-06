@@ -18,6 +18,8 @@ A quality-of-life mod that enables point-and-click movement for your character a
 *   **Shortcut Mode**: Toggle Click2Move on or off from the shortcut bar.
 *   **Disable on Arrival**: Optionally turn Click2Move off after reaching the last queued destination, so the middle mouse button returns to its normal use.
 *   **Stuck Detection**: If your character or vehicle gets stuck, the mod will automatically attempt to find a new path to your destination.
+*   **Dynamic World Invalidation**: Active routes are indexed by map chunk so newly built obstacles, rotated entities, removed gates, and slippery tile changes trigger immediate braking inside stopping distance or a 30-tick coalesced background repath farther ahead.
+*   **Mod Compatibility Interface**: External vehicle and road mods can register declarative braking, turning, drift, grip, and speed-limit profiles via the `click2move` remote interface.
 *   **Configurable**: Customize the mod's behavior through a variety of settings in the "Mod settings" menu.
 
 ## How to Use
@@ -79,6 +81,28 @@ You can adjust these settings in `Settings -> Mod settings`.
 > **Note**: Settings can be changed on the fly. The global update interval re-registers the movement scheduler when changed. Characters on ground paths or in flight check arrival every tick once the destination is close enough to reach before the next scheduled update. Cars and characters also steer every tick while the next update could take them past a corner, or past a waypoint that straight-line movement cannot prove they passed, and vehicles while one update of turning could carry them past the heading they need. Margin settings apply to paths requested after the change. Vehicles finishing a move keep applying their brakes every tick regardless of this interval.
 
 Stuck recovery lasts 30 game ticks for a character slide and 60 game ticks for a vehicle reverse. These durations and the no-progress limit are independent of the update interval; a larger interval can delay detection until the next scheduled update.
+
+## Mod Compatibility Remote Interface
+
+Other mods can integrate custom vehicles (including scripted or drifting vehicles) and special road tiles without editing Click2Move via `remote.call("click2move", ...)`. All arguments must be plain declarative tables (strings, booleans, finite numbers; no functions or userdata) and are validated and copied into persistent storage. Invalid profiles are rejected and fall back to Click2Move's conservative default model.
+
+*   `register_vehicle_profile(profile)` → `boolean, string?`
+    *   `prototype` (string, required): entity prototype name.
+    *   `factorio_line` (string or string[], optional): supported Factorio line(s), e.g. `"2.1"` or `{"2.0", "2.1"}`.
+    *   `safe_deceleration` (number > 0, optional): conservative constant deceleration in tiles/tick².
+    *   `rotation_speed` (number > 0, optional): turning rate in turns/tick.
+    *   `tank_driving` (boolean, optional): override tank-style turning law.
+    *   `drift_tolerance` (number ≥ 0 or `{speed, position, stationary_ticks}`, optional): arrival settling tolerance for drifting vehicles.
+    *   `speed_limit` (number > 0, optional): recommended maximum speed in tiles/tick.
+    *   `scripted_movement` (boolean, optional): marks movement driven by script outside native `vehicle.speed`.
+*   `register_tile_profile(profile)` → `boolean, string?`
+    *   `tile` (string, required): tile prototype name.
+    *   `factorio_line` (string or string[], optional): supported Factorio line(s).
+    *   `friction_modifier` (or `friction_multiplier`, number ≥ 0, optional): conservative upper bound on Factorio's `vehicle_friction_modifier` scale (lower = more slippery, e.g. `0.8` concrete, `0.1` ice; never exceeds the prototype's own modifier).
+    *   `speed_limit` (number > 0, optional): recommended maximum speed in tiles/tick; vehicles brake in advance before entering the tile.
+*   `unregister_vehicle_profile(name)` / `unregister_tile_profile(name)` → `boolean`
+*   `get_vehicle_profile(name)` / `get_tile_profile(name)` → `table?` (defensive copy)
+*   `invalidate_profiles()`: prunes profiles incompatible with the active Factorio line or removed prototypes and rebuilds cached physics tables (also invoked automatically in `on_configuration_changed`).
 
 ## Installation
 

@@ -54,8 +54,8 @@ end
 -- Steer every tick while one update could overshoot an unproven waypoint, or,
 -- for a turning vehicle, the heading it needs.
 ---@return boolean changed
-local function update_corner_approach(data, entity, path, step, overshooting)
-  local approaching = (overshooting or Navigation.near_unproven_waypoint(path, data.current_waypoint, entity.position, step)) or nil
+local function update_corner_approach(data, entity, path, step, overshooting, threshold_sq)
+  local approaching = (overshooting or Navigation.near_unproven_waypoint(path, data.current_waypoint, entity.position, step, threshold_sq)) or nil
   if approaching == data.corner_approach then return false end
   data.corner_approach = approaching
   return true
@@ -247,6 +247,28 @@ local function brake_and_repath(player_index, data, player, vehicle)
   return false
 end
 
+-- Immediately apply straight braking and enter repath recovery when a world
+-- change blocks the active vehicle route inside its braking distance.
+---@param player_index uint32
+---@param data PlayerMoveData
+---@param vehicle LuaEntity
+function Movement.begin_world_repath(player_index, data, vehicle)
+  local goal = data and data.goals and data.goals[1]
+  if not goal or data.stuck_state == "repathing" or data.vehicle_arrival then return end
+  local player = game.players[player_index]
+  if not player or not player.valid or not PlayerData.can_control_entity(player, vehicle) then return end
+  Pathfinding.cancel_background_repath(goal)
+  Navigation.reset_waypoint_motion(data)
+  goal.no_cache = true
+  data.repath_pause = nil
+  local stop = VehicleBraking.begin_settle(vehicle)
+  stop.started_tick = game.tick
+  data.vehicle_repath_stop = stop
+  data.stuck_state = "repathing"
+  VehicleBraking.apply(vehicle)
+  PlayerData.notify_changed()
+end
+
 -- Handle vehicle movement
 ---@param player_index integer | string
 ---@param data PlayerMoveData
@@ -314,7 +336,9 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
 
   if not goal.path or #goal.path == 0 then return true end
   local speed = math.abs(vehicle.speed or 0)
-  local dynamic_threshold_sq = (config.vehicle_proximity_threshold + speed * 3.0) ^ 2
+  local dynamic_threshold = config.vehicle_proximity_threshold + speed * 3.0
+  local dynamic_threshold_sq = dynamic_threshold ^ 2
+  Navigation.prepare_path(goal.path)
   local was_pending = data.waypoint_scan_pending
   local previous_waypoint = data.current_waypoint
   -- A waypoint under the vehicle's own body is reached: a car cannot drive
@@ -329,9 +353,10 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
   -- the limit needs one tick of travel. Per-tick control ends only once the
   -- vehicle is also inside the limit for a whole update interval.
   local step_ticks = data.corner_approach and 1 or config.update_interval
+  local remaining_advances = math.max(0, Navigation.MAX_WAYPOINT_ADVANCES - advanced)
   local speed_limit, curve_target, on_curve, reached, repath = VehicleSpeed.control(vehicle, goal.path,
     data.current_waypoint, goal.path_clearance, speed * step_ticks, data, speed_context,
-    speed * config.update_interval, previous_waypoint)
+    speed * config.update_interval, previous_waypoint, remaining_advances)
   if repath then return brake_and_repath(player_index, data, player, vehicle) end
   if (config.debug_curve or config.debug_bezier or config.debug_margins) and goal.rendering
       and goal.rendering.curve_reference ~= goal.vehicle_reference then
@@ -480,7 +505,7 @@ function Movement.handle_vehicle(player_index, data, player, vehicle)
     or (riding.acceleration == defines.riding.acceleration.nothing and speed_limit ~= nil)
     or (riding.acceleration == defines.riding.acceleration.braking
       and VehicleSpeed.braking_overshoots(vehicle, speed_limit, config.update_interval + 1, speed_context))
-  if update_corner_approach(data, vehicle, goal.path, speed * config.update_interval, overshooting) then
+  if update_corner_approach(data, vehicle, goal.path, speed * config.update_interval, overshooting, dynamic_threshold_sq) then
     PlayerData.notify_changed()
   end
 
@@ -525,11 +550,13 @@ function Movement.handle_character(player_index, data, player, character)
 
   if #goal.path == 0 then return true end
   local speed_per_tick = character.character_running_speed or 0
-  local dynamic_threshold_sq = (config.proximity_threshold + speed_per_tick * 1.5) ^ 2
+  local dynamic_threshold = config.proximity_threshold + speed_per_tick * 1.5
+  local dynamic_threshold_sq = dynamic_threshold ^ 2
+  Navigation.prepare_path(goal.path)
   local was_pending, was_arriving = data.waypoint_scan_pending, data.character_arrival
   local advanced, pending = Navigation.advance_waypoints(data, character, goal.path, dynamic_threshold_sq, game.tick,
     goal.path_clearance)
-  local approach_changed = update_corner_approach(data, character, goal.path, speed_per_tick * config.update_interval)
+  local approach_changed = update_corner_approach(data, character, goal.path, speed_per_tick * config.update_interval, nil, dynamic_threshold_sq)
   local at_final = data.current_waypoint == #goal.path
   if not at_final then
     data.character_arrival = nil

@@ -1179,5 +1179,305 @@ test("a long run of duplicate nodes keeps node inspection bounded", function()
   assert(reads <= 512, "duplicate lookback performed unbounded work: " .. reads .. " reads")
 end)
 
+test("dense non-intersecting turns remain non-ambiguous while crossings and parallel tracks are flagged", function()
+  local _, runtime = fixture("car", 1, 0)
+  local dense_obtuse = {}
+  for i = 0, 30 do dense_obtuse[#dense_obtuse + 1] = point(i) end
+  for i = 1, 30 do dense_obtuse[#dense_obtuse + 1] = point(30 + 15 * i / 30, 25.981 * i / 30) end
+  local dense_right = {}
+  for i = 0, 20 do dense_right[#dense_right + 1] = point(i) end
+  for i = 1, 20 do dense_right[#dense_right + 1] = point(20, i) end
+  for _, case in ipairs({{"dense obtuse", dense_obtuse}, {"dense 90 deg", dense_right},
+      {"sparse 90 deg", {point(0), point(4), point(4, 30)}},
+      {"sparse hairpin", {point(-30), point(10), point(-30, 8), point(-50, 8)}}}) do
+    local p = path(case[2])
+    runtime.navigation.prepare_path(p)
+    for i = 1, #p do
+      assert(not runtime.navigation.is_ambiguous_waypoint(p, i, 6 ^ 2),
+        case[1] .. " falsely marked waypoint " .. i .. " ambiguous")
+    end
+  end
+  local crossing = path(Sim.densify({point(0, 0), point(10, 0), point(10, 10), point(5, 10), point(5, -10)}))
+  runtime.navigation.prepare_path(crossing)
+  -- Node 6 is at (5, 0), directly on the orthogonal crossing.
+  assert(runtime.navigation.is_ambiguous_waypoint(crossing, 6, 6 ^ 2), "orthogonal crossing node must be ambiguous")
+  -- Node 18 is at (10, 7), more than 6 tiles from the crossing and non-parallel.
+  assert(not runtime.navigation.is_ambiguous_waypoint(crossing, 18, 4 ^ 2), "distant loop node must stay non-ambiguous")
+end)
+
+test("orthogonal crossing blocks passed_waypoint off-branch while observed forward crossing advances", function()
+  local corners = {point(0, 0), point(5, 0), point(10, 0), point(10, 10), point(5, 10), point(5, 0), point(5, -10)}
+  local route_pts = Sim.densify(corners)
+  local state, runtime = fixture("car", 1, 0)
+  state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+  runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+  local data = runtime.route(route_pts)
+  -- Node 6 is (5, 0) on the first (eastbound) pass.
+  data.current_waypoint = 6
+  -- Stationary past x=5 on the crossing vertical leg must NOT trigger passed_waypoint.
+  runtime.tick(1, point(5.4, 2.5))
+  equal(data.current_waypoint, 6, "stationary vehicle on crossing branch falsely advanced")
+  -- Perpendicular southbound motion with slight east wobble must NOT advance the eastbound crossing node.
+  runtime.tick(1, point(4.9, 3.0))
+  runtime.tick(1, point(5.1, 2.0))
+  equal(data.current_waypoint, 6, "perpendicular crossing motion falsely advanced")
+  -- Genuine observed eastbound crossing of x=5 along y=0 advances cleanly.
+  runtime.tick(1, point(4.6, 0.1))
+  equal(data.current_waypoint, 6)
+  runtime.tick(1, point(5.4, 0.1))
+  equal(data.current_waypoint, 7, "observed forward crossing must advance")
+  -- Full closed-loop simulation around an orthogonal crossing completes both legs without cutting the loop.
+  local sim = Sim.simulate({points = route_pts, margin = 2, max_ticks = 2000})
+  assert(sim.arrived, "orthogonal crossing simulation did not arrive")
+  equal(sim.stuck, 0)
+end)
+
+test("figure-8 crossing protects both loops in waypoint stepping and closed-loop simulation", function()
+  local fig8 = Sim.densify({
+    point(0, 0), point(12, 0), point(24, 0), point(24, 16), point(12, 16),
+    point(12, 0), point(12, -16), point(0, -16), point(0, 0), point(-12, 0)
+  })
+  local state, runtime = fixture("car", 1, 0)
+  state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+  runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+  local data = runtime.route(fig8)
+  -- Waypoint 13 is (12, 0) on the first pass.
+  equal(data.goals[1].path[13].position.x, 12)
+  equal(data.goals[1].path[13].position.y, 0)
+  assert(runtime.navigation.is_ambiguous_waypoint(data.goals[1].path, 13, 6 ^ 2))
+  data.current_waypoint = 13
+  runtime.tick(1, point(12.5, 2.0))
+  equal(data.current_waypoint, 13, "figure-8 crossing must not advance from off-branch position")
+  runtime.tick(1, point(11.6, 0))
+  runtime.tick(1, point(12.4, 0))
+  equal(data.current_waypoint, 14, "figure-8 crossing must advance on observed eastbound crossing")
+
+  for _, margin in ipairs({0, 2}) do
+    local sim = Sim.simulate({points = fig8, margin = margin, max_ticks = 4000})
+    assert(sim.arrived, "figure-8 simulation failed at margin " .. margin)
+    equal(sim.stuck, 0, "figure-8 simulation got stuck at margin " .. margin)
+  end
+end)
+
+test("parallel tracks separated by 0.5, 1 and 3 tiles resist cross-track skipping", function()
+  for _, sep in ipairs({0.5, 1, 3}) do
+    local pts = Sim.densify({point(0, 0), point(20, 0), point(20, sep), point(0, sep)})
+    local state, runtime = fixture("car", 1, 0)
+    state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+    runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+    local data = runtime.route(pts)
+    local p = data.goals[1].path
+    -- Waypoint 11 is (10, 0) on Track 1; Track 2 runs back along y = sep.
+    local is_ambig, conflict_sq = runtime.navigation.is_ambiguous_waypoint(p, 11, 6 ^ 2)
+    assert(is_ambig, "parallel track sep=" .. sep .. " must be ambiguous")
+    assert(math.abs(conflict_sq - sep * sep) < 1e-6, "conflict_sq mismatch for sep=" .. sep)
+    -- Stationary or parallel motion on Track 2 (y = sep) must not advance Track 1's waypoint (10, 0).
+    data.current_waypoint = 11
+    runtime.tick(1, point(10.3, sep))
+    equal(data.current_waypoint, 11, "stationary car on track 2 (sep=" .. sep .. ") skipped track 1")
+    runtime.tick(1, point(9.6, sep))
+    runtime.tick(1, point(10.4, sep))
+    equal(data.current_waypoint, 11, "motion on track 2 (sep=" .. sep .. ") crossed track 1 plane")
+    -- Genuine observed motion on Track 1 (y = 0) advances cleanly.
+    runtime.tick(1, point(9.6, 0))
+    runtime.tick(1, point(10.4, 0))
+    equal(data.current_waypoint, 12, "motion on track 1 (sep=" .. sep .. ") must advance")
+  end
+end)
+
+test("exoskeleton character crosses an ambiguous intersection cleanly including diagonal steps", function()
+  local speed = 1.125
+  local route_pts = Sim.densify({point(0, 0), point(10, 0), point(10, 8), point(5, 8), point(5, -8)})
+  local state, runtime = fixture("character", 1, speed)
+  state.player_settings["c2m-character-proximity-threshold"].value = 2
+  runtime.events[6]({setting = "c2m-character-proximity-threshold", player_index = 1})
+  local data = runtime.route(route_pts)
+  -- Waypoint 6 is (5, 0) at the crossing.
+  assert(runtime.navigation.is_ambiguous_waypoint(data.goals[1].path, 6, (2 + speed * 1.5) ^ 2))
+  data.current_waypoint = 6
+  -- Stationary off-line past x=5 does not skip.
+  runtime.tick(1, point(5.3, 1.0))
+  equal(data.current_waypoint, 6)
+  -- 45-degree diagonal step crossing x=5 right through (5, 0) advances.
+  local step = speed / math.sqrt(2)
+  runtime.tick(1, point(5 - step * 0.4, -step * 0.4))
+  runtime.tick(1, point(5 + step * 0.6, step * 0.6))
+  equal(data.current_waypoint, 7, "boosted character diagonal crossing must advance")
+end)
+
+test("reversing car advances through an ambiguous crossing by observed displacement", function()
+  local route_pts = Sim.densify({point(10, 0), point(0, 0), point(0, 8), point(5, 8), point(5, -8)})
+  local state, runtime = fixture("car", 1, -0.3)
+  state.entity.orientation = 0.25 -- facing east while reversing west along y=0
+  state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+  runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+  local data = runtime.route(route_pts)
+  -- Waypoint 6 is (5, 0) at the crossing, approached westbound in reverse.
+  assert(runtime.navigation.is_ambiguous_waypoint(data.goals[1].path, 6, 6 ^ 2))
+  data.current_waypoint = 6
+  runtime.tick(1, point(4.5, 2.0))
+  equal(data.current_waypoint, 6, "stationary reversing car off-branch must not skip")
+  runtime.tick(1, point(5.2, 0))
+  runtime.tick(1, point(4.8, 0))
+  equal(data.current_waypoint, 7, "reversing displacement across incoming plane must advance")
+end)
+
+test("save/load directly at an ambiguous crossing preserves protection and resumes cleanly", function()
+  local route_pts = Sim.densify({point(0, 0), point(10, 0), point(10, 10), point(5, 10), point(5, -10)})
+  for _, kind in ipairs({"character", "car"}) do
+    local state, runtime = fixture(kind, 1, kind == "character" and 0.5 or 0.3)
+    if kind == "car" then
+      state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+      runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+    end
+    local data = runtime.route(route_pts)
+    data.current_waypoint = 6 -- (5, 0) crossing
+    runtime.tick(1, point(4.7, 0))
+    -- Reload fresh VM right at the crossing.
+    local reloaded = vm(state); reloaded.env.game = nil; reloaded.load()
+    reloaded.env.game = Fake.game(state)
+    -- Stationary off-branch position right after reload must NOT jump.
+    reloaded.tick(1, point(5.4, 1.5))
+    equal(data.current_waypoint, 6, kind .. " falsely skipped crossing after reload")
+    -- Observed forward crossing after reload advances cleanly (step 0.4 <= speed 0.5).
+    reloaded.tick(1, point(4.8, 0))
+    reloaded.tick(1, point(5.2, 0))
+    equal(data.current_waypoint, 7, kind .. " failed to cross intersection after reload")
+  end
+end)
+
+test("intervals 1, 10 and 60 drop to per-tick control approaching an ambiguous crossing", function()
+  local route_pts = Sim.densify({point(0, 0), point(20, 0), point(20, 10), point(10, 10), point(10, -10)})
+  for _, interval in ipairs({1, 10, 60}) do
+    local state, runtime = fixture("character", interval, 0.5)
+    state.player_settings["c2m-character-proximity-threshold"].value = 2
+    runtime.events[6]({setting = "c2m-character-proximity-threshold", player_index = 1})
+    local data = runtime.route(route_pts)
+    -- Start straight along y=0, approaching the crossing at (10, 0) (node 11).
+    -- At x=8, distance to (10, 0) is 2 tiles; within 1 update at interval 10/60.
+    data.current_waypoint = 9 -- (8, 0)
+    runtime.tick(interval, point(8, 0))
+    if interval > 1 then
+      assert(data.corner_approach and runtime.events[1],
+        "interval " .. interval .. " must enable per-tick updates before ambiguous crossing")
+    end
+    -- Move straight through (10, 0) on the incoming line (step 0.4 <= speed 0.5).
+    data.current_waypoint = 11
+    runtime.tick(1, point(9.8, 0))
+    runtime.tick(1, point(10.2, 0))
+    equal(data.current_waypoint, 12, "interval " .. interval .. " must cross ambiguous node cleanly")
+  end
+end)
+
+test("unprepared large path with a mid-route crossing keeps inspection bounded to 64 nodes", function()
+  local state, runtime = fixture("car", 1, 0)
+  local values = {}
+  for i = 1, 5000 do values[i] = {position = point(i, 0)} end
+  -- Loop back across (4995, 0) near the middle of the 10000-node path.
+  values[5001] = {position = point(5000, 3)}
+  values[5002] = {position = point(4995, 3)}
+  values[5003] = {position = point(4995, 0)}
+  values[5004] = {position = point(4995, -5)}
+  for i = 5005, 10000 do values[i] = {position = point(4995, -(i - 4999))} end
+  local reads = 0
+  local proxy = setmetatable({}, {__len = function() return #values end,
+    __index = function(_, key) reads = reads + 1; return values[key] end})
+  local data = {current_waypoint = 4995}
+  state.entity.position = point(4995.4, 1.5)
+  local advanced = runtime.navigation.advance_waypoints(data, state.entity, proxy, 6 ^ 2, 1, 0, 1)
+  equal(advanced, 0, "unprepared crossing must still block off-branch passed_waypoint")
+  equal(data.current_waypoint, 4995)
+  assert(reads <= 512, "local spatial check exceeded bounded reads: " .. reads)
+end)
+
+test("lockstep determinism: host and reloaded client agree across radii and dense parallel tracks", function()
+  for _, sep in ipairs({10, 12, 14}) do
+    local pts = Sim.densify({point(0, 0), point(40, 0), point(40, sep), point(0, sep)})
+    local state, host = fixture("car", 1, 0.5)
+    local data = host.route(pts)
+    local p = data.goals[1].path
+    -- Host queries radius 16 first, then 8, then 32.
+    local host_a16, host_sq16 = host.navigation.is_ambiguous_waypoint(p, 21, 16 ^ 2)
+    local host_a8, host_sq8 = host.navigation.is_ambiguous_waypoint(p, 21, 8 ^ 2)
+    local host_a32, host_sq32 = host.navigation.is_ambiguous_waypoint(p, 21, 32 ^ 2)
+    -- Reload into a fresh client VM with no per-VM cache and query radius 8 first.
+    local client = vm(state); client.env.game = nil; client.load()
+    client.env.game = Fake.game(state)
+    local cli_a8, cli_sq8 = client.navigation.is_ambiguous_waypoint(p, 21, 8 ^ 2)
+    local cli_a16, cli_sq16 = client.navigation.is_ambiguous_waypoint(p, 21, 16 ^ 2)
+    local cli_a32, cli_sq32 = client.navigation.is_ambiguous_waypoint(p, 21, 32 ^ 2)
+    equal(cli_a8, host_a8, "sep=" .. sep .. " r=8 lockstep mismatch")
+    equal(cli_sq8, host_sq8, "sep=" .. sep .. " r=8 conflict_sq mismatch")
+    equal(cli_a16, host_a16, "sep=" .. sep .. " r=16 lockstep mismatch")
+    equal(cli_sq16, host_sq16, "sep=" .. sep .. " r=16 conflict_sq mismatch")
+    equal(cli_a32, host_a32, "sep=" .. sep .. " r=32 lockstep mismatch")
+    equal(cli_sq32, host_sq32, "sep=" .. sep .. " r=32 conflict_sq mismatch")
+    assert(not cli_a8, "sep=" .. sep .. " must not be ambiguous at r=8")
+    assert(cli_a16, "sep=" .. sep .. " must be ambiguous at r=16")
+  end
+
+  -- Dense 0.5-tile-spaced parallel track at radius 16 must not drop conflict to adjacent-segment budget.
+  local dense = {}
+  for i = 0, 80 do dense[#dense + 1] = point(i * 0.5, 0) end
+  dense[#dense + 1] = point(40, 2)
+  for i = 80, 0, -1 do dense[#dense + 1] = point(i * 0.5, 2) end
+  local state, host = fixture("car", 1, 0.5)
+  local data = host.route(dense)
+  local p = data.goals[1].path
+  local a16, sq16 = host.navigation.is_ambiguous_waypoint(p, 41, 16 ^ 2)
+  assert(a16 and math.abs(sq16 - 4) < 1e-6, "dense 0.5-tile parallel track missed conflict at radius 16")
+  local client = vm(state); client.env.game = nil; client.load()
+  client.env.game = Fake.game(state)
+  local ca16, csq16 = client.navigation.is_ambiguous_waypoint(p, 41, 16 ^ 2)
+  equal(ca16, a16, "dense parallel track lockstep mismatch")
+  equal(csq16, sq16, "dense parallel track conflict_sq mismatch")
+end)
+
+test("long prepared paths over 4096 nodes protect distant parallel returns and localize ambiguity", function()
+  local pts = {}
+  for i = 0, 2049 do pts[#pts + 1] = point(i, 0) end
+  pts[#pts + 1] = point(2049, 0.5)
+  for i = 2049, 0, -1 do pts[#pts + 1] = point(i, 0.5) end
+  assert(#pts > 4096)
+  local state, runtime = fixture("car", 1, 0)
+  state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+  runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+  local data = runtime.route(pts)
+  local p = data.goals[1].path
+  local is_ambig, sq = runtime.navigation.is_ambiguous_waypoint(p, 100, 6 ^ 2)
+  assert(is_ambig and math.abs(sq - 0.25) < 1e-6, "4100-node prepared path must detect distant 0.5-tile return")
+  data.current_waypoint = 100
+  runtime.tick(1, point(99.3, 0.5))
+  equal(data.current_waypoint, 100, "off-track car on 4100-node path must not skip outbound waypoint")
+
+  -- Local path_has_ambiguity stays false far from an isolated crossing on the same route.
+  local localized = path(Sim.densify({
+    point(0, 0), point(80, 0), point(90, 0), point(90, 10), point(85, 10), point(85, -10)
+  }))
+  runtime.navigation.prepare_path(localized)
+  assert(not runtime.navigation.path_has_ambiguity(localized, 5, 6 ^ 2),
+    "path_has_ambiguity must be false far before an isolated crossing")
+  assert(runtime.navigation.path_has_ambiguity(localized, 75, 6 ^ 2),
+    "path_has_ambiguity must be true approaching the crossing")
+end)
+
+test("combined waypoint and smooth-trajectory advancement stays bounded to 16 per update", function()
+  local pts = {}
+  for i = 0, 120 do pts[#pts + 1] = point(i * 0.2, 0) end
+  pts[#pts + 1] = point(80, 0)
+  local state, runtime = fixture("car", 1, 0.9)
+  state.player_settings["c2m-vehicle-path-margin"].value = 2
+  state.player_settings["c2m-vehicle-proximity-threshold"].value = 6
+  runtime.events[6]({setting = "c2m-vehicle-path-margin", player_index = 1})
+  runtime.events[6]({setting = "c2m-vehicle-proximity-threshold", player_index = 1})
+  local data = runtime.route(pts)
+  -- Prime previous position at (0,0), then jump 8 tiles (40 dense nodes) in one tick.
+  runtime.tick(1, point(0, 0))
+  local start_wp = data.current_waypoint
+  runtime.tick(1, point(8, 0))
+  assert(data.current_waypoint - start_wp <= 16,
+    "single update advanced more than 16 waypoints: " .. tostring(data.current_waypoint - start_wp))
+end)
+
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end
 print(#tests .. " waypoint skipping tests passed")

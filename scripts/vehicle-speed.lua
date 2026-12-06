@@ -23,6 +23,8 @@
 ]]
 
 local Util = require("scripts/util")
+local CompatProfiles = require("scripts/compat-profiles")
+local Navigation = require("scripts/navigation")
 local Trajectory = require("scripts/vehicle-trajectory")
 
 local VehicleSpeed = {}
@@ -73,9 +75,18 @@ local function tile_friction()
   if not min_tile_friction then
     -- The most slippery tile anywhere, so friction is never overestimated.
     min_tile_friction = 1
-    for _, tile in pairs(prototypes.tile) do
-      local modifier = tile.vehicle_friction_modifier
-      if modifier and modifier < min_tile_friction then min_tile_friction = modifier end
+    if prototypes and prototypes.tile then
+      for _, tile in pairs(prototypes.tile) do
+        local modifier = tile.vehicle_friction_modifier
+        if modifier and modifier < min_tile_friction then min_tile_friction = modifier end
+      end
+    end
+    local custom_tiles = CompatProfiles.get_tile_profiles_raw()
+    if custom_tiles then
+      for _, profile in pairs(custom_tiles) do
+        local modifier = profile.friction_multiplier
+        if modifier and modifier < min_tile_friction then min_tile_friction = modifier end
+      end
     end
   end
   return min_tile_friction
@@ -178,15 +189,28 @@ local function critical_radius(rotation, tank, v_max)
   return math.sqrt(v_max) / denom
 end
 
----@return {brake: number, accel: number, friction: number, friction_base: number, v_max: number, r_crit: number, rotation: number, tank: boolean, shape: table}?
+---@return {brake: number, decel: number?, accel: number, friction: number, friction_base: number, v_max: number, speed_limit: number?, r_crit: number, rotation: number, tank: boolean, shape: table}?
 local function vehicle_model(vehicle)
   local constants = prototype_data(vehicle.prototype)
-  if not (constants and constants.valid) then return nil end
+  local compat = CompatProfiles.get_vehicle_profile_raw(vehicle.name)
+  if compat and compat.scripted_movement and not compat.safe_deceleration then
+    -- Scripted vehicles without a declared safe deceleration cannot rely on
+    -- native braking force; leave them unmodelled (speed_limit still applies).
+    return nil
+  end
+  local decel = compat and compat.safe_deceleration or nil
+  local has_native = constants and constants.valid
+  if not has_native and not decel then return nil end
+  if not constants then return nil end
+
   local acceleration, top_speed = fuel_multipliers(vehicle, constants)
   local grid = vehicle.grid
   local bonus = grid and grid.movement_bonus or 0
-  local rotation = constants.rotation
-  if constants.tank then
+  local tank = constants.tank
+  if compat and compat.tank_driving ~= nil then tank = compat.tank_driving end
+  local rotation = (compat and compat.rotation_speed) or constants.rotation
+  if not (rotation and rotation > 0) then return nil end
+  if tank and not (compat and compat.rotation_speed) then
     rotation = rotation * math.max(0.75, 0.75 + 0.25 * acceleration * (1 + bonus))
   end
   -- The engine accepts a negative friction modifier, which then pushes the
@@ -194,18 +218,29 @@ local function vehicle_model(vehicle)
   -- unmodelled, like a prototype without brakes.
   local modifier = vehicle.friction_modifier or 1
   if not (modifier >= 0) then return nil end
-  local friction_base = constants.friction * modifier
-  local friction = friction_base * constants.terrain_friction
-  local accel = constants.accel * acceleration * (1 + bonus) * top_speed * top_speed
+  local terrain_f = constants.terrain_friction
+  if not has_native then
+    local tf = 1 + (tile_friction() - 1) * constants.terrain_modifier
+    if tf < 0 then return nil end
+    terrain_f = tf
+  end
+  local friction_base = math.max(0, constants.friction) * modifier
+  local friction = friction_base * terrain_f
+  local accel = has_native and (constants.accel * acceleration * (1 + bonus) * top_speed * top_speed) or 0
   local v_max = max_speed_for(accel, friction)
+  local speed_limit = compat and compat.speed_limit or nil
+  if speed_limit and speed_limit < v_max then v_max = speed_limit end
+  local brake = has_native and (constants.brake * (braking_scales_with_fuel() and top_speed * top_speed or 1)) or 0
   return {
-    brake = constants.brake * (braking_scales_with_fuel() and top_speed * top_speed or 1),
+    brake = brake,
+    decel = decel,
     accel = accel,
     friction = friction,
     friction_base = friction_base,
     v_max = v_max,
-    r_crit = critical_radius(rotation, constants.tank, v_max),
-    rotation = rotation, tank = constants.tank, shape = constants
+    speed_limit = speed_limit,
+    r_crit = critical_radius(rotation, tank, v_max),
+    rotation = rotation, tank = tank, shape = constants
   }
 end
 
@@ -225,9 +260,19 @@ function VehicleSpeed.body_radius(vehicle)
   return constants and constants.body or 0
 end
 
--- Distance to brake from speed to rest: the integral of v^2 / (P + f v^2).
-local function stopping_distance_raw(p, f, speed)
+-- Distance to brake from speed to rest.
+-- Native energy braking: integral of v^2 / (P + f v^2).
+-- Constant safe deceleration (compat profile): integral of v / (a + f v).
+local function stopping_distance_raw(p, f, speed, decel)
   if speed <= 0 then return 0 end
+  if decel then
+    if f <= FRICTION_EPS then return speed * speed / (2 * decel) end
+    local u = f * speed / decel
+    if u < 0.01 then
+      return speed * speed / decel * (0.5 - u * (1 / 3 - u * (0.25 - u * (0.2 - u / 6))))
+    end
+    return speed / f - (decel / (f * f)) * math.log(1 + u)
+  end
   if f <= FRICTION_EPS then return speed * speed * speed / (3 * p) end
   local z_squared = speed * speed * f / p
   if z_squared < .01 then
@@ -240,36 +285,41 @@ local function stopping_distance_raw(p, f, speed)
 end
 
 local function stopping_distance(model, speed)
-  return stopping_distance_raw(model.brake, model.friction, speed)
+  return stopping_distance_raw(model.brake, model.friction, speed, model.decel)
 end
 
 function VehicleSpeed.stopping_distance(vehicle, speed, context)
   local model = model_for(vehicle, context)
   if not model then return nil end
   local f = (context and context.vehicle == vehicle and context.horizon_friction) or model.friction
-  return stopping_distance_raw(model.brake, f, math.abs(speed or vehicle.speed or 0))
+  return stopping_distance_raw(model.brake, f, math.abs(speed or vehicle.speed or 0), model.decel)
 end
 
 -- The highest speed that can still brake to `target` within `distance`.
-local function speed_before_raw(p, f, target, distance)
+local function speed_before_raw(p, f, target, distance, decel)
   if distance <= 0 then return target end
-  local needed = stopping_distance_raw(p, f, target) + distance
+  if decel and f <= FRICTION_EPS then
+    return math.sqrt(target * target + 2 * decel * distance)
+  end
+  local needed = stopping_distance_raw(p, f, target, decel) + distance
   local low, high = target, math.max(target, 1)
-  while stopping_distance_raw(p, f, high) < needed and high < 64 do high = high * 2 end
+  while stopping_distance_raw(p, f, high, decel) < needed and high < 64 do high = high * 2 end
   for _ = 1, 32 do
     local middle = (low + high) * 0.5
-    if stopping_distance_raw(p, f, middle) < needed then low = middle else high = middle end
+    if stopping_distance_raw(p, f, middle, decel) < needed then low = middle else high = middle end
   end
   return low
 end
 
 local function speed_before(model, target, distance)
-  return speed_before_raw(model.brake, model.friction, target, distance)
+  return speed_before_raw(model.brake, model.friction, target, distance, model.decel)
 end
 
 local function turning_speed(model, radius)
   local turn = TAU * model.rotation * RADIUS_SAFETY * radius
-  return math.max(MIN_CORNER_SPEED, model.tank and turn or turn * turn)
+  local v = math.max(MIN_CORNER_SPEED, model.tank and turn or turn * turn)
+  if model.speed_limit and model.speed_limit < v then v = model.speed_limit end
+  return v
 end
 
 -- Stable ln(1 + x) for small x >= 0.
@@ -280,9 +330,13 @@ local function log1p_pos(x)
   return math.log(1 + x)
 end
 
--- Time to brake from v_start down to v_end under d(v^2)/dt = -2*(p + f*v^2).
-local function brake_time_raw(p, f, v_start, v_end)
+-- Time to brake from v_start down to v_end.
+local function brake_time_raw(p, f, v_start, v_end, decel)
   if v_start <= v_end then return 0 end
+  if decel then
+    if f <= FRICTION_EPS then return (v_start - v_end) / decel end
+    return log1p_pos(f * (v_start - v_end) / (decel + f * v_end)) / f
+  end
   if f <= FRICTION_EPS then
     return (v_start * v_start - v_end * v_end) / (2 * p)
   end
@@ -361,6 +415,7 @@ local function travel_time(model, segments)
   local count = #segments
   if count == 0 then return 0 end
   local p = model.brake
+  local decel = model.decel
   local f = model.friction or 0
   local a = model.accel or 0
   local v_max = model.v_max or math.huge
@@ -424,22 +479,22 @@ local function travel_time(model, segments)
       v_in = math.min(v_in_max, v_out)
     elseif a <= 0 then
       -- Fallback for prototypes without acceleration data: backward braking only.
-      local v_brake = speed_before_raw(p, f, v_out, length)
+      local v_brake = speed_before_raw(p, f, v_out, length, decel)
       v_in = math.min(cap, v_brake)
-      local d_brake = stopping_distance_raw(p, f, v_in) - stopping_distance_raw(p, f, v_out)
-      total = total + brake_time_raw(p, f, v_in, v_out)
+      local d_brake = stopping_distance_raw(p, f, v_in, decel) - stopping_distance_raw(p, f, v_out, decel)
+      total = total + brake_time_raw(p, f, v_in, v_out, decel)
         + math.max(0, length - d_brake) / math.max(v_in, MIN_CORNER_SPEED)
     else
-      local v_brake = speed_before_raw(p, f, v_out, length)
+      local v_brake = speed_before_raw(p, f, v_out, length, decel)
       v_in = math.min(v_in_max, v_brake)
       local d_a_cap = cap < math.huge and accel_distance_raw(a, f, v_in, cap) or math.huge
       local d_b_cap = cap < math.huge
-        and math.max(0, stopping_distance_raw(p, f, cap) - stopping_distance_raw(p, f, v_out)) or math.huge
+        and math.max(0, stopping_distance_raw(p, f, cap, decel) - stopping_distance_raw(p, f, v_out, decel)) or math.huge
       if cap < math.huge and d_a_cap + d_b_cap <= length then
         local d_cruise = length - d_a_cap - d_b_cap
         total = total + accel_time_raw(a, f, v_in, cap)
           + d_cruise / math.max(cap, MIN_CORNER_SPEED)
-          + brake_time_raw(p, f, cap, v_out)
+          + brake_time_raw(p, f, cap, v_out, decel)
       else
         -- Triangular accelerate-then-brake profile peaking at v_peak <= cap.
         local low = math.max(v_in, v_out)
@@ -448,7 +503,7 @@ local function travel_time(model, segments)
           high = math.max(low, 1)
           while high < 64 do
             local da = accel_distance_raw(a, f, v_in, high)
-            local db = math.max(0, stopping_distance_raw(p, f, high) - stopping_distance_raw(p, f, v_out))
+            local db = math.max(0, stopping_distance_raw(p, f, high, decel) - stopping_distance_raw(p, f, v_out, decel))
             if da + db >= length then break end
             high = high * 2
           end
@@ -456,11 +511,11 @@ local function travel_time(model, segments)
         for _ = 1, 16 do
           local mid = (low + high) * 0.5
           local da = accel_distance_raw(a, f, v_in, mid)
-          local db = math.max(0, stopping_distance_raw(p, f, mid) - stopping_distance_raw(p, f, v_out))
+          local db = math.max(0, stopping_distance_raw(p, f, mid, decel) - stopping_distance_raw(p, f, v_out, decel))
           if da + db < length then low = mid else high = mid end
         end
         local v_peak = (low + high) * 0.5
-        total = total + accel_time_raw(a, f, v_in, v_peak) + brake_time_raw(p, f, v_peak, v_out)
+        total = total + accel_time_raw(a, f, v_in, v_peak) + brake_time_raw(p, f, v_peak, v_out, decel)
       end
     end
     exit = v_in
@@ -501,20 +556,34 @@ end
 
 local sample_scalar, project_frame = Trajectory.sample_scalar, Trajectory.project_frame
 
--- A tile's vehicle_friction_modifier, or `fallback` (the global minimum) if
--- the tile is unavailable. Reading tile.prototype builds a wrapper, so the
--- immutable modifier is cached by tile name.
-local function sample_tile_modifier(surface, x, y, fallback)
+-- A tile's conservative vehicle_friction_modifier (taking any registered tile
+-- compatibility profile into account), plus its optional recommended speed
+-- limit. Reading tile.prototype builds a wrapper, so the modifier is cached by
+-- tile name and invalidated whenever profiles change.
+local function sample_tile_info(surface, x, y, fallback)
   local tile = surface.get_tile(math.floor(x), math.floor(y))
-  if not tile or tile.valid == false then return fallback end
+  if not tile or tile.valid == false then return fallback, nil end
   local name = tile.name
+  local profile = name and CompatProfiles.get_tile_profile_raw(name)
   local modifier = name and tile_modifiers[name]
   if modifier == nil then
     local proto = tile.prototype
     modifier = proto and proto.vehicle_friction_modifier
+    if profile and profile.friction_multiplier ~= nil then
+      if type(modifier) == "number" then
+        modifier = math.min(modifier, profile.friction_multiplier)
+      else
+        modifier = profile.friction_multiplier
+      end
+    end
     if type(modifier) ~= "number" then modifier = fallback end
     if name then tile_modifiers[name] = modifier end
   end
+  return modifier, profile and profile.speed_limit or nil
+end
+
+local function sample_tile_modifier(surface, x, y, fallback)
+  local modifier = sample_tile_info(surface, x, y, fallback)
   return modifier
 end
 
@@ -541,53 +610,83 @@ local function route_model_for(vehicle, path, model)
   end
   local friction = model.friction_base * terrain_multiplier(constants, tile_mod)
   local v_max = max_speed_for(model.accel, friction)
+  if model.speed_limit and model.speed_limit < v_max then v_max = model.speed_limit end
   local r_crit = critical_radius(model.rotation, model.tank, v_max)
   return {
     v_max = v_max,
     r_crit = r_crit,
     brake = model.brake,
+    decel = model.decel,
     accel = model.accel,
     friction = friction,
     rotation = model.rotation,
     tank = model.tank,
+    speed_limit = model.speed_limit,
     radius_safety = RADIUS_SAFETY,
     min_corner_speed = MIN_CORNER_SPEED
   }
 end
 
 -- Minimum tile friction modifier under the vehicle and along the reference
--- from s towards s_end. Samples at most SCAN_STEP apart visit every tile the
--- centre line crosses, and the two side tiles of a diagonal step cover a
--- crossing near a tile corner. Stops early at the global minimum, and after
--- SCAN_SAMPLES samples: it returns how far it covered, and the caller treats
--- everything beyond with the global minimum. No allocations or tick caches.
-local function horizon_tile_modifier(surface, geometry, position, s, s_end, fallback)
+-- from s towards s_end, plus optional conservative braking cap for any
+-- speed-limited compatibility tile ahead. Samples at most SCAN_STEP apart
+-- visit every tile the centre line crosses, and the two side tiles of a
+-- diagonal step cover a crossing near a tile corner. Stops early at the global
+-- minimum (unless tile speed limits are active), and after SCAN_SAMPLES
+-- samples: it returns how far it covered, and the caller treats everything
+-- beyond with the global minimum. No allocations or tick caches.
+local function horizon_tile_modifier(surface, geometry, position, s, s_end, fallback, model, step)
+  local check_limits = model ~= nil and CompatProfiles.has_tile_speed_limits()
   local last_x, last_y = math.floor(position.x), math.floor(position.y)
-  local min_mod = sample_tile_modifier(surface, last_x, last_y, fallback)
-  if min_mod <= fallback or s_end <= s then return min_mod, s_end end
+  local min_mod, tile_limit = sample_tile_info(surface, last_x, last_y, fallback)
+  local speed_cap = tile_limit
+  if (not check_limits and min_mod <= fallback) or s_end <= s then return min_mod, s_end, speed_cap end
+  local requested_end = s_end
   local samples = math.ceil((s_end - s) / SCAN_STEP)
+  local truncated = false
   if samples > SCAN_SAMPLES then
     samples = SCAN_SAMPLES
     s_end = s + SCAN_SAMPLES * SCAN_STEP
+    truncated = s_end < requested_end and s_end < geometry.total_length
   end
   local stride = (s_end - s) / samples
+  local react = (step or 0) + REACTION_TILES
+  local function apply_tile_cap(limit_here, dist_ahead)
+    if not limit_here then return end
+    local allowed = dist_ahead <= react and limit_here
+      or speed_before(model, limit_here, dist_ahead - react)
+    if not speed_cap or allowed < speed_cap then speed_cap = allowed end
+  end
   for i = 0, samples do
-    local px, py = sample_scalar(geometry, s + i * stride)
+    local dist_ahead = i * stride
+    local px, py = sample_scalar(geometry, s + dist_ahead)
     local tx, ty = math.floor(px), math.floor(py)
     if tx ~= last_x or ty ~= last_y then
-      local m = sample_tile_modifier(surface, tx, ty, fallback)
+      local m, lim = sample_tile_info(surface, tx, ty, fallback)
+      if check_limits then apply_tile_cap(lim, dist_ahead) end
       if tx ~= last_x and ty ~= last_y then
-        m = math.min(m, sample_tile_modifier(surface, tx, last_y, fallback),
-          sample_tile_modifier(surface, last_x, ty, fallback))
+        local m1, l1 = sample_tile_info(surface, tx, last_y, fallback)
+        local m2, l2 = sample_tile_info(surface, last_x, ty, fallback)
+        m = math.min(m, m1, m2)
+        if check_limits then
+          apply_tile_cap(l1, dist_ahead)
+          apply_tile_cap(l2, dist_ahead)
+        end
       end
       if m < min_mod then
         min_mod = m
-        if min_mod <= fallback then return min_mod, s_end end
+        if not check_limits and min_mod <= fallback then return min_mod, s_end, speed_cap end
       end
       last_x, last_y = tx, ty
     end
   end
-  return min_mod, s_end
+  if check_limits and truncated then
+    -- Conservatively hand off to the strictest registered tile speed_limit
+    -- beyond the 80-tile scan cap so fast cars can always brake in time for
+    -- a speed-limited zone just past the horizon.
+    apply_tile_cap(CompatProfiles.min_tile_speed_limit(), s_end - s)
+  end
+  return min_mod, s_end, speed_cap
 end
 
 -- Backward braking pass over [s + step + REACTION_TILES, s_end] using the
@@ -598,6 +697,7 @@ local function horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_en
   local segments = geometry.segments
   local count = #segments
   local brake = plan.model.brake
+  local decel = plan.model.decel
   local s_brake = s + step + REACTION_TILES
   if count == 0 or segment_index == 0 then
     return 0
@@ -636,14 +736,14 @@ local function horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_en
   for idx = end_seg_idx, start_seg_idx, -1 do
     local piece = segments[idx]
     local lo_s = idx == start_seg_idx and math.max(piece.start_s, s_brake) or piece.start_s
-    local cap = piece.radius and turning_speed(plan.model, piece.radius) or math.huge
+    local cap = piece.radius and turning_speed(plan.model, piece.radius) or (plan.model.speed_limit or math.huge)
     if hi_s > lo_s then
       if cap <= v_curr or (cap < math.huge
-          and stopping_distance_raw(brake, f_horizon, cap) + 1e-9
-            < stopping_distance_raw(brake, f_horizon, v_curr) + (hi_s - lo_s)) then
+          and stopping_distance_raw(brake, f_horizon, cap, decel) + 1e-9
+            < stopping_distance_raw(brake, f_horizon, v_curr, decel) + (hi_s - lo_s)) then
         v_curr = cap
       else
-        v_curr = math.min(cap, speed_before_raw(brake, f_horizon, v_curr, hi_s - lo_s))
+        v_curr = math.min(cap, speed_before_raw(brake, f_horizon, v_curr, hi_s - lo_s, decel))
       end
     else
       v_curr = math.min(v_curr, cap)
@@ -668,6 +768,9 @@ local function horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_en
   local cur_seg = segments[segment_index]
   if cur_seg.radius then
     v_curr = math.min(v_curr, turning_speed(plan.model, cur_seg.radius))
+  end
+  if plan.model.speed_limit and plan.model.speed_limit < v_curr then
+    v_curr = plan.model.speed_limit
   end
   return v_curr
 end
@@ -729,8 +832,8 @@ end
 -- The scalar inputs a model-dependent build used. Saved with a committed
 -- reference, they let a reloaded or joining peer rebuild exactly the same
 -- curve without serializing a long segment list.
-local ROUTE_MODEL_FIELDS = {"v_max", "r_crit", "brake", "accel", "friction", "rotation", "tank",
-  "radius_safety", "min_corner_speed"}
+local ROUTE_MODEL_FIELDS = {"v_max", "r_crit", "brake", "decel", "accel", "friction", "rotation", "tank",
+  "speed_limit", "radius_safety", "min_corner_speed"}
 local function same_route_model(a, b)
   if a == b then return true end
   if not (a and b) then return false end
@@ -781,6 +884,7 @@ local function profile(path, vehicle, clearance, context, owner)
   end
   if reusable and cached.model.friction == model.friction and cached.model.friction_base == model.friction_base
       and cached.model.rotation == model.rotation and cached.model.brake == model.brake
+      and cached.model.decel == model.decel and cached.model.speed_limit == model.speed_limit
       and cached.model.accel == model.accel then
     return cached
   end
@@ -832,7 +936,7 @@ local function profile(path, vehicle, clearance, context, owner)
   limits[count + 1] = 0
   for index = count, 1, -1 do
     local segment = segments[index]
-    local cap = segment.radius and turning_speed(model, segment.radius) or math.huge
+    local cap = segment.radius and turning_speed(model, segment.radius) or (model.speed_limit or math.huge)
     if index < count then
       -- Zero/unknown clearance and exact reversals retain explicit corners.
       local next_segment = segments[index + 1]
@@ -955,17 +1059,47 @@ end
 --- the limit for leaving per-tick control
 ---@param previous_waypoint? integer waypoint before the latest proximity scan, for legacy saves
 ---@return number?, MapPosition?, boolean?, integer?, boolean? repath
-function VehicleSpeed.control(vehicle, path, index, clearance, step, state, context, interval_step, previous_waypoint)
+function VehicleSpeed.control(vehicle, path, index, clearance, step, state, context, interval_step, previous_waypoint, max_reached)
   if not path or #path == 0 then return nil end
   local owner = state and state.goals and state.goals[1]
   local plan = profile(path, vehicle, clearance, context, owner)
-  if not plan then return nil end
+  if not plan then
+    -- Unmodelled or scripted vehicles can still enforce a registered vehicle
+    -- or tile recommended speed limit conservatively.
+    local compat = CompatProfiles.get_vehicle_profile_raw(vehicle.name)
+    local cap = compat and compat.speed_limit or nil
+    if CompatProfiles.has_tile_speed_limits() and vehicle.surface
+        and vehicle.surface.valid ~= false and vehicle.surface.get_tile then
+      local pos = vehicle.position
+      local tile = pos and vehicle.surface.get_tile(math.floor(pos.x), math.floor(pos.y))
+      local tprof = tile and tile.valid ~= false and tile.name and CompatProfiles.get_tile_profile_raw(tile.name)
+      if tprof and tprof.speed_limit and (not cap or tprof.speed_limit < cap) then
+        cap = tprof.speed_limit
+      end
+    end
+    if cap then
+      if context and context.vehicle == vehicle then
+        context.coast_speed = cap * 0.95
+        context.interval_limit = cap
+      end
+      return cap, nil, false, index
+    end
+    return nil
+  end
   index = math.max(1, math.min(index, #path))
   local position, geometry = vehicle.position, plan.geometry
   local history = state and state.vehicle_trajectory
   local same_motion = history and history.path == path and history.entity == vehicle
   local rebuild = same_motion and history.revision ~= Trajectory.REVISION
   local reference_s = same_motion and not rebuild and history.s or nil
+  -- When profile or tile invalidation rebuilt a curve of different geometry
+  -- under the same Trajectory.REVISION, remap arc-length progress via the
+  -- immutable raw-path distance `history.source` instead of reusing stale `s`.
+  if reference_s and history.source and ((history.total_length
+      and math.abs(history.total_length - geometry.total_length) > 1e-4)
+      or (history.segment_count and history.segment_count ~= #geometry.segments)) then
+    reference_s = Trajectory.at_source(geometry, history.source)
+  end
   -- Explicit waypoint steering has already accepted every node before index.
   -- The vehicle body may reach a corner before its centre does; do not keep
   -- braking for that old corner after steering has moved to the next leg.
@@ -977,13 +1111,45 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
       resume_frame(plan, vehicle, path, previous_waypoint or index, minimum_s, history, owner and owner.vehicle_reference, step)
     if not s then return 0, nil, nil, nil, true end
   else
+    local ambiguous = Navigation.path_has_ambiguity(path, index, plan.corridor + 6)
+    local max_s
+    if ambiguous then
+      if reference_s then
+        local moved = step or 0
+        if history and history.x and history.y then
+          local dx, dy = position.x - history.x, position.y - history.y
+          moved = math.sqrt(dx * dx + dy * dy)
+        end
+        max_s = reference_s + math.max(moved * 2.5 + 0.5, (step or 0) + 0.5)
+        -- At an exact reversal cusp, control intentionally begins reversing
+        -- before the vehicle physically reaches the tip; allow the mirrored
+        -- transition onto the immediately following reversed leg.
+        if plan.reversals then
+          local low, high = 1, #geometry.segments
+          while low < high do
+            local mid = math.floor((low + high) / 2)
+            if geometry.segments[mid].end_s < reference_s then low = mid + 1 else high = mid end
+          end
+          if plan.reversals[low] then
+            local tip_s = geometry.segments[low].end_s
+            local rev_window = math.max(1.5, math.abs(vehicle.speed or 0) * 6 + 0.5)
+            if tip_s - reference_s <= rev_window then
+              max_s = math.max(max_s, 2 * tip_s - reference_s + moved + 0.5)
+            end
+          end
+        end
+      else
+        max_s = geometry.waypoint_s[math.min(#path, index + 1)] + plan.corridor
+      end
+    end
     s, offset, signed_offset, tx, ty, curvature_now, segment_index =
-      project_frame(geometry, position, index, minimum_s, reference_s)
+      project_frame(geometry, position, index, minimum_s, reference_s, max_s)
     if not reference_s and plan.smooth then
       -- A first proximity scan can already be several raw nodes ahead. Compare
       -- the start too, instead of mistaking the current line for off-route ground.
+      local start_max_s = ambiguous and (geometry.waypoint_s[math.min(#path, 2)] + plan.corridor) or nil
       local start_s, start_offset, start_signed, start_tx, start_ty, start_curv, start_index =
-        project_frame(geometry, position, 1)
+        project_frame(geometry, position, 1, nil, nil, start_max_s)
       if start_offset < offset then
         s, offset, signed_offset, tx, ty, curvature_now, segment_index =
           start_s, start_offset, start_signed, start_tx, start_ty, start_curv, start_index
@@ -998,11 +1164,15 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
     local progress = history or {}
     progress.path, progress.entity, progress.s, progress.revision = path, vehicle, s, Trajectory.REVISION
     progress.source = source
+    progress.x, progress.y = position.x, position.y
+    progress.total_length = geometry.total_length
+    progress.segment_count = #geometry.segments
     state.vehicle_trajectory = progress
   end
   local reached, advances = index, 0
+  local reach_cap = max_reached ~= nil and max_reached or 16
   if plan.smooth and offset <= plan.tracking then
-    while reached < #path and advances < 16 and geometry.waypoint_s[reached] <= s do
+    while reached < #path and advances < reach_cap and geometry.waypoint_s[reached] <= s do
       reached, advances = reached + 1, advances + 1
     end
   end
@@ -1025,26 +1195,40 @@ function VehicleSpeed.control(vehicle, path, index, clearance, step, state, cont
   local model = plan.model
   local f_horizon = model.friction
   local limit = speed_before(model, cap, distance - step - REACTION_TILES)
-  local turn_cap = segment and segment.radius and turning_speed(model, segment.radius) or math.huge
+  local turn_cap = segment and segment.radius and turning_speed(model, segment.radius) or (model.speed_limit or math.huge)
   if turn_cap < limit then limit = turn_cap end
   local surface = vehicle.surface
+  local has_tile_limits = CompatProfiles.has_tile_speed_limits()
+  local tile_speed_cap
   -- Friction cannot raise the current arc's turning ceiling either.
-  if segment and model.friction_base > FRICTION_EPS and limit < turn_cap
-      and abs_speed >= coast_speed_for(model, limit, f_horizon)
-      and surface and surface.valid ~= false and surface.get_tile then
+  if segment and surface and surface.valid ~= false and surface.get_tile
+      and (has_tile_limits or (model.friction_base > FRICTION_EPS and limit < turn_cap
+        and abs_speed >= coast_speed_for(model, limit, f_horizon))) then
     local global_min = tile_friction()
     -- Covering the current stopping distance suffices: the pass hands over
-    -- to the conservative profile where it ends.
-    local horizon = stopping_distance_raw(model.brake, model.friction, abs_speed * 1.1 + 0.05)
-      + step + REACTION_TILES + 2
-    local min_mod, s_end = horizon_tile_modifier(surface, geometry, position, s,
-      math.min(geometry.total_length, s + horizon), global_min)
-    local f_local = model.friction_base * terrain_multiplier(model.shape, min_mod)
-    if f_local > model.friction + FRICTION_EPS then
-      f_horizon = f_local
-      limit = math.max(limit, horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_end))
+    -- to the conservative profile where it ends. When tile speed limits are
+    -- registered, scan at least far enough to cover braking from the planned
+    -- limit so distant slow zones are respected even while accelerating.
+    local scan_speed = abs_speed * 1.1 + 0.05
+    if has_tile_limits then
+      local cruise = math.min(limit, model.v_max or limit)
+      if cruise < math.huge and cruise > scan_speed then scan_speed = cruise end
     end
+    local horizon = stopping_distance_raw(model.brake, model.friction, scan_speed, model.decel)
+      + step + REACTION_TILES + 2
+    local min_mod, s_end, t_cap = horizon_tile_modifier(surface, geometry, position, s,
+      math.min(geometry.total_length, s + horizon), global_min, model, step)
+    tile_speed_cap = t_cap
+    if model.friction_base > FRICTION_EPS and limit < turn_cap then
+      local f_local = model.friction_base * terrain_multiplier(model.shape, min_mod)
+      if f_local > model.friction + FRICTION_EPS then
+        f_horizon = f_local
+        limit = math.max(limit, horizon_speed_limit(plan, segment_index, s, step, f_horizon, s_end))
+      end
+    end
+    if tile_speed_cap and tile_speed_cap < limit then limit = tile_speed_cap end
   end
+  if model.speed_limit and model.speed_limit < limit then limit = model.speed_limit end
 
   local lookahead = math.max(0.8, abs_speed * 6, offset * 2)
   if segment and segment.radius and offset <= plan.tracking then
@@ -1240,7 +1424,7 @@ function VehicleSpeed.braking_overshoots(vehicle, speed_limit, interval, context
   local speed = math.abs(vehicle.speed or 0)
   if speed <= speed_limit then return false end
   local friction = (context and context.vehicle == vehicle and context.horizon_friction) or model.friction
-  local step = model.brake / speed + friction * speed
+  local step = (model.decel or (model.brake / speed)) + friction * speed
   local target_limit = (interval == 1 and context and context.vehicle == vehicle and context.braking_floor) or speed_limit
   return speed - step * interval < target_limit
 end
@@ -1277,6 +1461,75 @@ function VehicleSpeed.steering_overshoots(vehicle, target, interval, context)
   -- Reversing towards a target behind steers by the rear.
   if error > math.pi * 0.5 then error = math.pi - error end
   return error / TAU <= turn * (interval + 1)
+end
+
+-- Clear cached trajectory/speed plan for a single path (e.g. after tile changes).
+function VehicleSpeed.invalidate_path(path)
+  if path then profiles[path] = nil end
+end
+
+-- Check whether an axis-aligned box intersects the cached smoothed trajectory
+-- ahead of the vehicle's current progress within `inflate` tiles. Returns the
+-- earliest arc distance ahead, or nil if no cached smooth curve intersects it.
+function VehicleSpeed.trajectory_box_distance(path, data, min_x, min_y, max_x, max_y, inflate)
+  local cached = path and profiles[path]
+  if not cached or not cached.smooth or not cached.geometry then return nil end
+  local geometry = cached.geometry
+  local segments = geometry.segments
+  if not segments or #segments == 0 then return nil end
+  local s_now = data and data.vehicle_trajectory and data.vehicle_trajectory.path == path
+    and data.vehicle_trajectory.s or 0
+  local lx, ly = min_x - inflate, min_y - inflate
+  local rx, ry = max_x + inflate, max_y + inflate
+  for idx = 1, #segments do
+    local seg = segments[idx]
+    if seg.end_s >= s_now then
+      local s_lo = math.max(s_now, seg.start_s)
+      local span = seg.end_s - s_lo
+      local steps = seg.radius and math.max(2, math.min(16, math.ceil(span / 2))) or 2
+      local prev_x, prev_y = sample_scalar(geometry, s_lo)
+      for k = 1, steps do
+        local sk = s_lo + span * k / steps
+        local cur_x, cur_y = sample_scalar(geometry, sk)
+        -- Liang-Barsky clip of sub-segment (prev -> cur) against inflated box.
+        local dx, dy = cur_x - prev_x, cur_y - prev_y
+        local t0, t1 = 0, 1
+        local hit = true
+        local function clip(p, q)
+          if p == 0 then return q >= 0 end
+          local r = q / p
+          if p < 0 then
+            if r > t1 then return false end
+            if r > t0 then t0 = r end
+          else
+            if r < t0 then return false end
+            if r < t1 then t1 = r end
+          end
+          return true
+        end
+        if not (clip(-dx, prev_x - lx) and clip(dx, rx - prev_x)
+            and clip(-dy, prev_y - ly) and clip(dy, ry - prev_y)) then
+          hit = false
+        end
+        if hit then
+          local s_hit = s_lo + span * ((k - 1) + t0) / steps
+          return math.max(0, s_hit - s_now)
+        end
+        prev_x, prev_y = cur_x, cur_y
+      end
+    end
+  end
+  return nil
+end
+
+-- Clear all prototype, tile, and trajectory caches (e.g. after remote profile
+-- updates or configuration changes).
+function VehicleSpeed.invalidate_caches()
+  min_tile_friction = nil
+  prototype_cache = setmetatable({}, {__mode = "k"})
+  tile_modifiers = {}
+  profiles = setmetatable({}, {__mode = "k"})
+  reference_geometries = setmetatable({}, {__mode = "k"})
 end
 
 return VehicleSpeed

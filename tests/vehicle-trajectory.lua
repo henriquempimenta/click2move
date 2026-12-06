@@ -1007,5 +1007,17 @@ test("zero-alloc sample_scalar, project_frame and target_radius options match pu
   end
 end)
 
+test("monotonic projection ceiling prevents jumping across parallel or intersecting branches", function()
+  -- Parallel return track separated by 2 tiles (3 linear segments: seg 1 and seg 3 are 2 apart).
+  local plan = Trajectory.build(path({point(0, 0), point(20, 0), point(20, 2), point(0, 2)}), 0)
+  assert(#plan.segments == 3)
+  -- Drifted slightly closer to the return leg at x=10, y=1.2 while anchored at s=10.
+  local s_unbounded = Trajectory.project(plan, point(10, 1.2), 2, nil, 10)
+  local s_bounded, _, seg_bounded = Trajectory.project(plan, point(10, 1.2), 2, nil, 10, 12)
+  assert(s_unbounded > 22, "test fixture must exercise a branch jump when unbounded")
+  assert(s_bounded <= 12 and seg_bounded == 1,
+    "monotonic ceiling must keep projection on the incoming branch: got s=" .. tostring(s_bounded))
+end)
+
 for _, entry in ipairs(tests) do entry[2](); print("PASS " .. entry[1]) end
 print(#tests .. " vehicle trajectory tests passed")
